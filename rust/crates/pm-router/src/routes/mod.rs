@@ -10,6 +10,7 @@ pub mod health;
 pub mod live;
 pub mod mcp;
 pub mod metrics;
+pub mod multi_merge;
 pub mod planner;
 pub mod projects;
 pub mod proposals;
@@ -83,7 +84,6 @@ pub fn endpoint_directory() -> &'static Value {
             "admin_node": "/api/admin/nodes/{node_id}",
             "admin_node_contributor": "/api/admin/nodes/{node_id}/contributor",
             "mcp": "/mcp",
-            "metrics": "/metrics",
             "auth_github_session": "/auth/github/session",
             "auth_github_device_start": "/auth/github/device/start",
             "auth_github_device_poll": "/auth/github/device/poll",

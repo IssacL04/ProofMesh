@@ -398,15 +398,21 @@ where
                     .await
                     .map_err(pm_data::DataError::into_domain)?
                     .ok_or_else(|| DomainError::NotFound(task_id.into()))?;
+                let merged_manifest = task
+                    .merged_manifest_json
+                    .as_deref()
+                    .and_then(|s| serde_json::from_str::<Value>(s).ok());
                 Ok(json!({
                     "status": task.status,
                     "backend": task.backend,
                     "module_name": task.module_name,
                     "allowed_imports": task.allowed_imports,
+                    "merge_mode": task.merge_mode,
                     "merged_source": task.merged_source,
+                    "merged_manifest": merged_manifest,
                     "merge_error": task.merge_error,
-                    "compiler_checked": task.merged_source.is_some() && task.backend == "lean",
-                    "merged_source_policy": "Merged source is released only after the Host merge checks pass.",
+                    "compiler_checked": (task.merged_source.is_some() || task.merged_manifest_json.is_some()) && task.backend == "lean",
+                    "merged_source_policy": "Merged source or multi-file manifest is released only after the Host merge checks pass.",
                 }))
             }
             "get_task_credits" => {
@@ -472,6 +478,18 @@ where
                 ))
             }
             "update_task_policy" => {
+                if args.get("expected_co_planners").is_some_and(Value::is_null) {
+                    return Err(DomainError::BadRequest(
+                        "expected_co_planners must be a list".into(),
+                    ));
+                }
+                if args.get("expected_co_planners").is_some()
+                    && args.get("co_planners").is_some_and(Value::is_null)
+                {
+                    return Err(DomainError::BadRequest(
+                        "expected_co_planners requires a co_planners update".into(),
+                    ));
+                }
                 let input = UpdateTaskPolicyInput {
                     task_id: required(args, "task_id")?.into(),
                     priority: optional_i32(args, "priority")?,
@@ -482,6 +500,10 @@ where
                     expected_tags: args
                         .get("expected_tags")
                         .map(|_| optional_string_list(args, "expected_tags"))
+                        .transpose()?,
+                    expected_co_planners: args
+                        .get("expected_co_planners")
+                        .map(|_| optional_string_list(args, "expected_co_planners"))
                         .transpose()?,
                     co_planners: args
                         .get("co_planners")

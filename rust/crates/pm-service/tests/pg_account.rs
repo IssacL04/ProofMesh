@@ -859,3 +859,167 @@ async fn pat_dynamic_role_intersection_and_revocation_expire_demotion_invalidate
 
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn pat_auth_touches_last_used_at_and_default_slot_agent_id_is_deterministic() {
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
+    let now = 1_700_001_000.0;
+    seed_member(&pool, 909, "ada", "Ada", &["prover"], now - 100.0).await;
+
+    let pat_svc = PatTokenService::new(repo.clone()).with_secrets(FixedSecrets::new());
+    let caller_roles = BTreeSet::from(["prover".to_string()]);
+    let issued = pat_svc
+        .create_pat(
+            "Ada",
+            &caller_roles,
+            CreatePatInput {
+                label: "cli-test".into(),
+                roles: Some(vec!["prover".into()]),
+                expires_hours: None,
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(issued.pat.last_used_at.is_none());
+
+    let auth_svc = pm_service::auth::AuthService::new(
+        repo.clone(),
+        pm_service::auth::StaticTokenConfig::default(),
+    );
+    let _ctx = auth_svc
+        .resolve_identity(
+            pm_service::auth::Credentials::Bearer(&issued.token),
+            now + 10.0,
+        )
+        .await
+        .unwrap();
+    let listed = pat_svc.list_own_pats("Ada", now + 10.0).await.unwrap();
+    assert_eq!(listed[0].last_used_at, Some(now + 10.0));
+
+    // Repeated read-only snapshots for a member without persisted slot rows must
+    // return a stable deterministic slot-1 agent_id (never random per GET).
+    let prover_svc = ProverInstanceService::new(repo, 4);
+    let snap_a = prover_svc.snapshot("Ada", false, now + 20.0).await.unwrap();
+    let snap_b = prover_svc.snapshot("Ada", false, now + 21.0).await.unwrap();
+    assert_eq!(snap_a.agents[0].agent_id, snap_b.agents[0].agent_id);
+    assert!(snap_a.agents[0].agent_id.starts_with("Ada:prover-"));
+
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn pg_member_token_lookup_distinguishes_member_disabled_from_permanently_invalid() {
+    use pm_data::{AuthRepository, MemberTokenLookup};
+    use pm_service::auth::{AuthService, Credentials, StaticTokenConfig};
+
+    let Some((pool, repo, cleanup)) = fixture().await else {
+        return;
+    };
+    let now = 20_000.0;
+    seed_member(&pool, 8101, "grace", "Grace", &["planner"], now - 100.0).await;
+
+    let pat_svc = PatTokenService::new(repo.clone()).with_secrets(FixedSecrets::new());
+    let caller_roles = BTreeSet::from(["planner".to_string()]);
+    let issued = pat_svc
+        .create_pat(
+            "Grace",
+            &caller_roles,
+            CreatePatInput {
+                label: "neg-cache-pg".into(),
+                roles: Some(vec!["planner".into()]),
+                expires_hours: Some(1.0),
+            },
+            now,
+        )
+        .await
+        .unwrap();
+    let hash = sha256_hex(&issued.token);
+
+    // 1. Unknown hash -> PermanentlyInvalid.
+    assert!(matches!(
+        repo.member_token_lookup(&sha256_hex("pmt_unknown_hash"), now)
+            .await
+            .unwrap(),
+        MemberTokenLookup::PermanentlyInvalid
+    ));
+
+    // 2. Active token -> Active.
+    assert!(matches!(
+        repo.member_token_lookup(&hash, now).await.unwrap(),
+        MemberTokenLookup::Active(_)
+    ));
+
+    // 3. Emptying member roles -> MemberDisabled (NOT negative-cached; restoring works at 0ms).
+    let auth = AuthService::new(repo.clone(), StaticTokenConfig::default());
+    sqlx::query("UPDATE github_members SET roles = '[]' WHERE member_id = 'Grace'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.member_token_lookup(&hash, now + 1.0).await.unwrap(),
+        MemberTokenLookup::MemberDisabled
+    ));
+    assert!(matches!(
+        auth.resolve_identity(Credentials::Bearer(&issued.token), now + 1.0)
+            .await,
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    // Restore roles immediately -> AuthService must NOT be blocked by negative cache!
+    sqlx::query("UPDATE github_members SET roles = '[\"planner\"]' WHERE member_id = 'Grace'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    let restored = auth
+        .resolve_identity(Credentials::Bearer(&issued.token), now + 1.5)
+        .await
+        .expect("restored member must authenticate immediately at 0ms");
+    assert_eq!(restored.member_id.as_deref(), Some("Grace"));
+
+    // 4. Disjoint member roles (prover vs planner-only PAT) -> MemberDisabled, also immediately recoverable.
+    sqlx::query("UPDATE github_members SET roles = '[\"prover\"]' WHERE member_id = 'Grace'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.member_token_lookup(&hash, now + 2.0).await.unwrap(),
+        MemberTokenLookup::MemberDisabled
+    ));
+    assert!(matches!(
+        auth.resolve_identity(Credentials::Bearer(&issued.token), now + 2.0)
+            .await,
+        Err(DomainError::Unauthorized(_))
+    ));
+    sqlx::query("UPDATE github_members SET roles = '[\"planner\"]' WHERE member_id = 'Grace'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
+    assert!(auth
+        .resolve_identity(Credentials::Bearer(&issued.token), now + 2.5)
+        .await
+        .is_ok());
+
+    // 5. Expired and revoked tokens -> PermanentlyInvalid.
+    assert!(matches!(
+        repo.member_token_lookup(&hash, now + 3600.0).await.unwrap(),
+        MemberTokenLookup::PermanentlyInvalid
+    ));
+    pat_svc
+        .revoke_own_pat("Grace", &issued.pat.token_id, now + 3.0)
+        .await
+        .unwrap();
+    assert!(matches!(
+        repo.member_token_lookup(&hash, now + 3.0).await.unwrap(),
+        MemberTokenLookup::PermanentlyInvalid
+    ));
+    assert!(matches!(
+        auth.resolve_identity(Credentials::Bearer(&issued.token), now + 3.0)
+            .await,
+        Err(DomainError::Unauthorized(_))
+    ));
+
+    cleanup.finish().await;
+}

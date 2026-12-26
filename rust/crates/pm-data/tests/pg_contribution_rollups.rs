@@ -42,10 +42,16 @@ async fn fixture() -> Option<(String, String, PgPoolHandle, PgRepositories)> {
     Some((dsn, schema, pool, repo))
 }
 
-async fn projections(repo: &PgRepositories) -> [ClusterLiveRaw; 2] {
+async fn projections(repo: &PgRepositories) -> [ClusterLiveRaw; 4] {
     [
         repo.leaderboard_projection(100., 10.).await.unwrap(),
         repo.live_projection_with_details(100., 10., true, true)
+            .await
+            .unwrap(),
+        repo.leaderboard_projection_compact(100., 10.)
+            .await
+            .unwrap(),
+        repo.live_projection_compact(100., 10., false, false)
             .await
             .unwrap(),
     ]
@@ -82,7 +88,12 @@ async fn exact_history_is_display_only_and_new_contributions_need_fresh_review()
             after.contributions.nodes[1].contributor.as_deref(),
             Some("Ada:agent")
         );
-        assert_eq!(after.contributions.sessions[0].member_key, "Ada");
+        if after.contributions.sessions.is_empty() {
+            let compact = after.contributions.session_rollup.as_ref().unwrap();
+            assert_eq!(compact.buckets[0].member_key, "Ada");
+        } else {
+            assert_eq!(after.contributions.sessions[0].member_key, "Ada");
+        }
         let serialized = to_value(after).unwrap();
         assert!(serialized.get("contribution_rollups").is_none());
         assert_eq!(serialized, to_value(before).unwrap());

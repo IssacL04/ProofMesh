@@ -6,7 +6,10 @@ mod contribution;
 mod external_verifier;
 mod live_cache;
 mod merge;
-pub use merge::{MergeLockGuard, MergeNode, MergeRetryRecord, MergeTask, MergeTaskRepository};
+pub use merge::{
+    MergeLockGuard, MergeNode, MergeRetryRecord, MergeTask, MergeTaskRepository,
+    MultiMergeRepository, MultiMergeTopologySnapshot, MULTI_MERGE_EXPORT_FORMAT_VERSION,
+};
 mod nodes;
 mod planner;
 mod projects;
@@ -17,7 +20,7 @@ mod tasks;
 mod telemetry;
 use crate::{notify::QUEUE_NOTIFY_CHANNEL, DataError, PgPoolHandle, SystemRepository};
 pub use account::{AccountAdminRepository, SchemaMigrationRepository};
-pub use auth::AuthRepository;
+pub use auth::{AuthRepository, MemberTokenLookup};
 pub use cluster::ClusterRepository;
 pub use external_verifier::ExternalVerifierRepository;
 /// Service policy evaluated against the locked node's task receipts for C/U claims.

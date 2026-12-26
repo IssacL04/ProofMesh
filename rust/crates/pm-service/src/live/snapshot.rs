@@ -46,6 +46,14 @@ pub(super) fn clip_snapshot_text(raw: &str, max_bytes: usize, secrets: &[String]
     }
 }
 
+pub(super) struct ProjectContext {
+    pub tier_snapshot: Arc<TierSnapshot>,
+    pub runtime: RuntimeInfo,
+    pub secrets: Arc<[String]>,
+    pub presence: Arc<crate::presence::PresenceTracker>,
+}
+
+#[cfg(test)]
 pub(super) fn project<R, S: SystemRepository>(
     svc: &LiveService<R, S>,
     raw: ClusterLiveRaw,
@@ -53,9 +61,31 @@ pub(super) fn project<R, S: SystemRepository>(
     window: Window,
     verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
 ) -> Result<Value, DomainError> {
-    let tier_snapshot = svc.tier_snapshot();
-    let (provers_value, prover_keys) =
-        super::presence::provers_with_tiers(svc, &raw, &window, &tier_snapshot.config);
+    let ctx = ProjectContext {
+        tier_snapshot: svc.tier_snapshot(),
+        runtime: svc.runtime()?,
+        secrets: Arc::clone(&svc.secrets),
+        presence: Arc::clone(&svc.presence),
+    };
+    project_with_context(&ctx, raw, tasks, window, verifier_pool)
+}
+
+pub(super) fn project_with_context(
+    ctx: &ProjectContext,
+    raw: ClusterLiveRaw,
+    tasks: Vec<Value>,
+    window: Window,
+    verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
+) -> Result<Value, DomainError> {
+    let tier_snapshot = &ctx.tier_snapshot;
+    let secrets = ctx.secrets.as_ref();
+    let (provers_value, prover_keys) = super::presence::provers_with_context(
+        &ctx.presence,
+        secrets,
+        &raw,
+        &window,
+        &tier_snapshot.config,
+    );
     let Window {
         now,
         started,
@@ -65,13 +95,13 @@ pub(super) fn project<R, S: SystemRepository>(
         leaderboards,
         ..
     } = window;
-    let runtime = svc.runtime()?;
+    let runtime = &ctx.runtime;
     let mut planners = vec![];
     let mut planner_ids = BTreeSet::new();
     for p in &raw.presence {
         if super::presence::is_planner_presence(p) {
             planner_ids.insert(p.member_key.clone());
-            planners.push(json!({"member":p.member_key,"roles":p.roles,"last_seen_at":p.last_seen_at,"last_action":clip_snapshot_text(&p.last_action, SNAPSHOT_LAST_ACTION_BYTES, svc.secrets.as_ref())}));
+            planners.push(json!({"member":p.member_key,"roles":p.roles,"last_seen_at":p.last_seen_at,"last_action":clip_snapshot_text(&p.last_action, SNAPSHOT_LAST_ACTION_BYTES, secrets)}));
         }
     }
     let researchers = super::presence::canonical_researchers(&raw);
@@ -124,8 +154,8 @@ pub(super) fn project<R, S: SystemRepository>(
         .map(|c| {
             let mut row = json!({
                 "node_id":c.node_id, "task_id":c.task_id, "outcome":c.outcome,
-                "model_id":clip_snapshot_text(&c.model_id, super::tiers::MAX_MODEL_ID_BYTES, svc.secrets.as_ref()),
-                "harness":clip_snapshot_text(&c.harness, super::tiers::MAX_HARNESS_BYTES, svc.secrets.as_ref()),
+                "model_id":clip_snapshot_text(&c.model_id, super::tiers::MAX_MODEL_ID_BYTES, secrets),
+                "harness":clip_snapshot_text(&c.harness, super::tiers::MAX_HARNESS_BYTES, secrets),
                 "ended_at":c.ended_at,
                 "reported_total_tokens":c.reported_total_tokens,
             });
@@ -161,7 +191,17 @@ pub(super) fn project<R, S: SystemRepository>(
     }
     let replan = outcomes["needs_replan_nodes"].as_i64().unwrap_or(0);
     if replan > 0 {
-        alerts.push(json!({"severity":"warn","code":"NEEDS_REPLAN","message":format!("请 Planner 复查 {replan} 个 NEEDS_REPLAN 节点")}));
+        let mut alert = json!({"severity":"warn","code":"NEEDS_REPLAN","message":format!("请 Planner 复查 {replan} 个 NEEDS_REPLAN 节点")});
+        if !public {
+            let replan_tasks: Vec<&str> = raw
+                .tasks
+                .iter()
+                .filter(|t| t.needs_replan_nodes > 0)
+                .map(|t| t.task_id.as_str())
+                .collect();
+            alert["task_ids"] = json!(replan_tasks);
+        }
+        alerts.push(alert);
     }
     let expiring: Vec<_> = raw
         .active_leases
@@ -224,6 +264,7 @@ pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
     if let Some(runtime) = state.get_mut("runtime").and_then(Value::as_object_mut) {
         runtime.remove("server_time");
         runtime.remove("uptime_seconds");
+        runtime.remove("host_started_at");
     }
     for role in ["planners", "provers"] {
         if let Some(members) = state
@@ -232,18 +273,28 @@ pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
         {
             for member in members.iter_mut().filter_map(Value::as_object_mut) {
                 member.remove("last_seen_at");
-                if role == "planners" {
-                    member.remove("last_action");
-                }
+                member.remove("last_action");
             }
         }
     }
+    let strip_volatile_worker_fields = |workers: &mut Vec<Value>| {
+        for w in workers.iter_mut().filter_map(Value::as_object_mut) {
+            for volatile in [
+                "last_heartbeat_at",
+                "last_seen",
+                "capacity_expires_at",
+                "hardware_at",
+                "last_selfcheck",
+                "selfcheck_due_at",
+                "cooldown_until",
+            ] {
+                w.remove(volatile);
+            }
+        }
+    };
     if let Some(pool) = state.pointer_mut("/online/verifiers") {
         if let Some(workers) = pool.get_mut("workers").and_then(Value::as_array_mut) {
-            for w in workers.iter_mut().filter_map(Value::as_object_mut) {
-                w.remove("last_heartbeat_at");
-                w.remove("last_seen");
-            }
+            strip_volatile_worker_fields(workers);
         }
         if let Some(queued) = pool.get_mut("queued") {
             *queued = json!({"count":queued["count"]});
@@ -253,10 +304,7 @@ pub fn snapshot_etag(snapshot: &Value, public: bool) -> String {
         .pointer_mut("/leaderboards/verifiers")
         .and_then(Value::as_array_mut)
     {
-        for w in workers.iter_mut().filter_map(Value::as_object_mut) {
-            w.remove("last_heartbeat_at");
-            w.remove("last_seen");
-        }
+        strip_volatile_worker_fields(workers);
     }
     let mut encoded = String::new();
     python_json(&json!([public, state]), &mut encoded);
@@ -525,5 +573,140 @@ mod tests {
         assert!(is_online("OpsAdmin"));
         assert!(is_online("Carl"));
         assert!(!snap.to_string().contains("legacy-carl"));
+    }
+
+    #[test]
+    fn snapshot_etag_ignores_volatile_verifier_and_presence_fields() {
+        let a = json!({
+            "runtime": {"version": "4.2.0", "host_started_at": 1000.0},
+            "online": {
+                "provers": {
+                    "count": 1,
+                    "members": [{"member": "Ada", "last_action": "claim_node"}]
+                }
+            },
+            "leaderboards": {
+                "verifiers": [{
+                    "worker_id": "w1",
+                    "status": "ONLINE",
+                    "last_heartbeat_at": 1001.0,
+                    "capacity_expires_at": 1091.0,
+                    "hardware_at": 1000.0,
+                    "last_selfcheck": 950.0,
+                    "selfcheck_due_at": 1550.0,
+                    "cooldown_until": 0.0,
+                }]
+            }
+        });
+        let b = json!({
+            "runtime": {"version": "4.2.0", "host_started_at": 2000.0},
+            "online": {
+                "provers": {
+                    "count": 1,
+                    "members": [{"member": "Ada", "last_action": "heartbeat"}]
+                }
+            },
+            "leaderboards": {
+                "verifiers": [{
+                    "worker_id": "w1",
+                    "status": "ONLINE",
+                    "last_heartbeat_at": 1030.0,
+                    "capacity_expires_at": 1120.0,
+                    "hardware_at": 1020.0,
+                    "last_selfcheck": 1010.0,
+                    "selfcheck_due_at": 1610.0,
+                    "cooldown_until": 5.0,
+                }]
+            }
+        });
+        assert_eq!(snapshot_etag(&a, false), snapshot_etag(&b, false));
+        assert_eq!(snapshot_etag(&a, true), snapshot_etag(&b, true));
+    }
+
+    #[test]
+    fn public_live_hides_queue_metrics_by_member_and_worker_while_private_keeps_them() {
+        use crate::live::verifiers::ExternalVerifierPoolSnapshot;
+        use pm_data::MockSystemRepository;
+        use pm_domain::{RuntimeEndpoints, HOST_VERSION, SERVICE_NAME};
+
+        let info = RuntimeInfo {
+            service: SERVICE_NAME.to_string(),
+            version: HOST_VERSION.to_string(),
+            api_mode: "headless".to_string(),
+            database_backend: "postgresql".to_string(),
+            backend: "lean".to_string(),
+            verifier_mode: "remote".to_string(),
+            public_dashboard: true,
+            auth_required: true,
+            github_login: false,
+            endpoints: RuntimeEndpoints::default(),
+        };
+        let svc = LiveService::new(
+            (),
+            MockSystemRepository::new(info),
+            &StaticTokenConfig::default(),
+            TierConfig::default(),
+        );
+        let pool = ExternalVerifierPoolSnapshot {
+            online_workers: 1,
+            total_workers: 1,
+            attempt_classes: BTreeMap::from([("DONE".into(), 7), ("ENV_FAULT".into(), 2)]),
+            queue_metrics_by_worker: BTreeMap::from([(
+                "secret-worker-xyz".into(),
+                BTreeMap::from([("DONE".into(), 7)]),
+            )]),
+            queue_metrics_by_member: BTreeMap::from([(
+                "secret-member-abc".into(),
+                BTreeMap::from([("DONE".into(), 7)]),
+            )]),
+            ..Default::default()
+        };
+
+        let public_snap = project(
+            &svc,
+            ClusterLiveRaw::default(),
+            vec![],
+            Window {
+                now: 1000.0,
+                started: 0.0,
+                seconds: 300.0,
+                public: true,
+                tasks_summary: false,
+                leaderboards: false,
+                viewer_member: None,
+                admin: false,
+            },
+            Some(&pool),
+        )
+        .unwrap();
+        let pub_qm = &public_snap["online"]["verifiers"]["queue_metrics"];
+        assert_eq!(pub_qm["by_class"]["DONE"], 7);
+        assert_eq!(pub_qm["by_worker"], json!({}));
+        assert_eq!(pub_qm["by_member"], json!({}));
+        let pub_text = public_snap.to_string();
+        assert!(!pub_text.contains("secret-worker-xyz"));
+        assert!(!pub_text.contains("secret-member-abc"));
+
+        let private_snap = project(
+            &svc,
+            ClusterLiveRaw::default(),
+            vec![],
+            Window {
+                now: 1000.0,
+                started: 0.0,
+                seconds: 300.0,
+                public: false,
+                tasks_summary: false,
+                leaderboards: false,
+                viewer_member: Some("Ada".into()),
+                admin: false,
+            },
+            Some(&pool),
+        )
+        .unwrap();
+        let priv_qm = &private_snap["online"]["verifiers"]["queue_metrics"];
+        assert_eq!(priv_qm["by_class"]["DONE"], 7);
+        assert_eq!(priv_qm["by_worker"]["secret-worker-xyz"]["DONE"], 7);
+        assert_eq!(priv_qm["by_member"]["secret-member-abc"]["DONE"], 7);
     }
 }

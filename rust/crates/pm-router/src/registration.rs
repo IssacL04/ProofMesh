@@ -32,6 +32,32 @@ async fn missing_route(method: Method, uri: Uri) -> ApiError {
         {
             "Task certificate routes have retired from pm-host. Use the standalone ProofMesh-Adapter-Goldbach service instead."
         }
+        (Method::GET | Method::HEAD, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/merged"))
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/')) =>
+        {
+            "Task /merged route has retired. Use GET /api/tasks/{task_id}?include_proofs=1 (planner/admin) or MCP inspect_task(view='merged')."
+        }
+        (Method::GET | Method::HEAD, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/verifications"))
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/')) =>
+        {
+            "Task /verifications route has retired. Use GET /api/tasks/{task_id}/credits or GET /api/cluster/live instead."
+        }
+        (Method::GET | Method::HEAD | Method::POST, path)
+            if path
+                .strip_prefix("/api/tasks/")
+                .and_then(|rest| rest.strip_suffix("/explorations"))
+                .is_some_and(|task_id| !task_id.is_empty() && !task_id.contains('/'))
+                || path == "/api/admin/explorations"
+                || path.starts_with("/api/admin/explorations/") =>
+        {
+            "Exploration routes have retired in v4. Use /api/projects research workbenches instead."
+        }
         _ => return ApiError::not_found("route_not_taken_over"),
     };
     ApiError::not_found("route_retired").with_message(message)
@@ -194,6 +220,10 @@ pub fn build_router(state: AppState) -> Router {
                 post_route_with_path!(routes::planner::update_task_policy),
             )
             .route(
+                "/api/v4/tasks/{task_id}/policy",
+                post_route_with_path!(routes::planner::update_task_policy),
+            )
+            .route(
                 "/api/tasks/{task_id}/nodes/{node_id}/guidance",
                 post_route_with_pair!(routes::planner::set_node_guidance),
             )
@@ -297,6 +327,21 @@ pub fn build_router(state: AppState) -> Router {
             "/internal/verifiers/quarantine",
             post_route!(routes::account::internal_verifier_quarantine),
         );
+    }
+    if state.multi_merge().is_some() {
+        app = app
+            .route(
+                "/internal/multi-merge/tasks",
+                read_route!(routes::multi_merge::list_tasks),
+            )
+            .route(
+                "/internal/multi-merge/tasks/{task_id}/export",
+                read_route_with_path!(routes::multi_merge::export_task),
+            )
+            .route(
+                "/internal/multi-merge/tasks/{task_id}/settle",
+                post_route_with_path!(routes::multi_merge::settle_task),
+            );
     }
 
     let middleware_state = state.clone();

@@ -5,7 +5,10 @@
 use super::catalog::{FAILURE_CLASSES, NOTE_KINDS};
 use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
 use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_QUERY_BYTES, MAX_TOKEN_COUNT};
-use pm_domain::{DISPATCH_PAUSE_CATEGORIES, MODEL_TIERS, NODE_DIFFICULTIES};
+use pm_domain::{
+    DISPATCH_PAUSE_CATEGORIES, MAX_COUNT_BOUND, MAX_COUNT_EVIDENCE_BYTES, MODEL_TIERS,
+    NODE_DIFFICULTIES,
+};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::sync::OnceLock;
@@ -22,6 +25,22 @@ fn bounded(max: usize) -> Value {
 
 fn positive_id() -> Value {
     json!({"type":"integer","minimum":1,"maximum":i64::MAX})
+}
+
+fn count_counterexample() -> Value {
+    let bound = json!({"type":"integer","minimum":0,"maximum":MAX_COUNT_BOUND});
+    json!({
+        "type":"object",
+        "description":"Only for STATEMENT_FALSE with the current lease_epoch. Give a finite instance and reproduction steps (up to 2048 UTF-8 bytes each). Use exact integers with lhs_lower_bound > rhs_upper_bound. A planner must independently review the evidence.",
+        "required":["instance","reproduction","lhs_lower_bound","rhs_upper_bound"],
+        "additionalProperties":false,
+        "properties":{
+            "instance":bounded(MAX_COUNT_EVIDENCE_BYTES),
+            "reproduction":bounded(MAX_COUNT_EVIDENCE_BYTES),
+            "lhs_lower_bound":bound,
+            "rhs_upper_bound":bound
+        }
+    })
 }
 
 fn strings() -> Value {
@@ -205,14 +224,14 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "get_verification_job" => (
-            "Read verification status. Pass job_id alone to read a job by ID (pending jobs may be polled and settled), or pass operation, node_id, lease_epoch and submission_id (optional agent_id matching the original submission, never with job_id) for a strictly read-only query by original submission key without resending the proof. operation is the internal stored operation name, not the tool/mode label: submit_proof(mode='final' or omitted/default) -> submit_proof; submit_proof(mode='draft') or legacy alias verify_draft -> verify_draft; decompose_node(mode='refinement') or legacy submit_refinement -> submit_refinement; decompose_node(mode='skeleton') or legacy submit_skeleton -> submit_skeleton. Lookup status is one of not_found, queued, running, succeeded, failed; succeeded returns child_node_ids created by that request and job_id when a job row exists. queued only means Host has not recorded an external request ID yet (external execution may already have started; aborted reservations can later read not_found). Judge outcome by top-level status and child_node_ids; result is only the matching receipt or job evidence payload.",
+            "Read verification status. Pass job_id alone to read a job by ID (pending jobs may be polled and settled), or pass operation, node_id, lease_epoch and submission_id (optional agent_id matching the original submission, never with job_id) for a strictly read-only query by original submission key without resending the proof. operation is the internal stored operation name, not the tool/mode label: submit_proof(mode='final' or omitted/default) -> submit_proof; submit_proof(mode='draft') -> verify_draft; decompose_node(mode='refinement') -> submit_refinement; decompose_node(mode='skeleton') -> submit_skeleton. Lookup status is one of not_found, queued, running, succeeded, failed; succeeded returns child_node_ids created by that request and job_id when a job row exists. queued only means Host has not recorded an external request ID yet (external execution may already have started; aborted reservations can later read not_found). Judge outcome by top-level status and child_node_ids; result is only the matching receipt or job evidence payload.",
             &[],
             json!({
                 "job_id":nonempty(),
                 "operation":{
                     "type":"string",
                     "enum":["submit_refinement","submit_skeleton","submit_proof","verify_draft"],
-                    "description":"Internal stored operation name, not the canonical tool name. Mapping from the original submission: submit_proof with mode omitted/null/'final' (default) -> 'submit_proof'; submit_proof(mode='draft') or legacy tool alias verify_draft -> 'verify_draft'; decompose_node(mode='refinement') or legacy tool alias submit_refinement -> 'submit_refinement'; decompose_node(mode='skeleton') or legacy tool alias submit_skeleton -> 'submit_skeleton'. A draft check must be queried with 'verify_draft' (querying it as 'submit_proof' is a valid enum value but returns not_found)."
+                    "description":"Internal stored operation name, not the canonical tool name. Mapping from the original submission: submit_proof with mode omitted/null/'final' (default) -> 'submit_proof'; submit_proof(mode='draft') -> 'verify_draft'; decompose_node(mode='refinement') -> 'submit_refinement'; decompose_node(mode='skeleton') -> 'submit_skeleton'. A draft check must be queried with 'verify_draft' (querying it as 'submit_proof' is a valid enum value but returns not_found)."
                 },
                 "node_id":nonempty(), "lease_epoch":epoch(), "submission_id":submission_id(), "agent_id":nonempty(),
             }),
@@ -258,6 +277,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             &["node_id","failure_class"],
             json!({
                 "node_id":nonempty(), "failure_class":{"type":"string","enum":FAILURE_CLASSES},
+                "count_counterexample":count_counterexample(),
                 "agent_id":nonempty(), "model_family":{"type":"string","maxLength":160},
                 "lease_epoch":epoch(), "version":epoch(), "submission_id":submission_id(),
                 "release":{"type":"boolean","default":true},
@@ -313,6 +333,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "task_id":bounded(512), "node_id":entity_id(),
                 "limit":{"type":"integer","minimum":1,"maximum":200,"default":50},
                 "offset":{"type":"integer","minimum":0,"default":0},
+                "include_pruned":{"type":"boolean","default":false},
                 "since_change":{"type":"integer","minimum":0},
                 "version":positive_id(),
                 "failure_class":{"type":"string","enum":FAILURE_CLASSES},
@@ -355,19 +376,19 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "manage_task" if !can_create_tasks => (
-            "Update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags). Task creation for named planners is currently disabled by host policy.",
+            "Update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners). Task creation for named planners is currently disabled by host policy.",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["update_policy"]},
                 "task_id":nonempty(),
                 "owner_planner":member_id(), "co_planners":co_planners(),
                 "priority":{"type":"integer","minimum":1,"maximum":100},
-                "tags":tags(), "expected_tags":strings(),
+                "tags":tags(), "expected_tags":strings(), "expected_co_planners":co_planners(),
                 "dispatch_enabled":{"type":"boolean"},
             }),
         ),
         "manage_task" => (
-            "Create a proof task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags).",
+            "Create a proof task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners).",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["create","update_policy"]},
@@ -381,7 +402,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                     "description":"Leave blank for native task creation. Non-empty shared declarations require an upstream with the task's verification backend."},
                 "owner_planner":member_id(), "co_planners":co_planners(),
                 "priority":{"type":"integer","minimum":1,"maximum":100},
-                "tags":tags(), "expected_tags":strings(),
+                "tags":tags(), "expected_tags":strings(), "expected_co_planners":co_planners(),
                 "dispatch_enabled":{"type":"boolean"},
             }),
         ),
@@ -520,6 +541,11 @@ mod tests {
             .get("frozen_statement")
             .is_some());
 
+        for schema in [&full, &narrowed] {
+            let props = &schema["inputSchema"]["properties"];
+            assert_eq!(props["expected_co_planners"], props["co_planners"]);
+        }
+
         let admin = session("admin", Some("Ops"), false, false);
         assert_eq!(
             definition("manage_task", &admin)["inputSchema"]["properties"]["action"]["enum"],
@@ -587,6 +613,34 @@ mod tests {
             s.allow_agent_approve_replan = approve_replan;
             let h = s.tools_hash();
             assert_eq!(h.len(), 16);
+        }
+    }
+
+    #[test]
+    fn report_failure_discloses_optional_closed_count_evidence() {
+        let prover = session("prover", Some("Ada"), false, false);
+        let schema = &definition("report_failure", &prover)["inputSchema"];
+        assert_eq!(schema["required"], json!(["node_id", "failure_class"]));
+        let evidence = &schema["properties"]["count_counterexample"];
+        assert_eq!(evidence["type"], "object");
+        assert_eq!(evidence["additionalProperties"], false);
+        assert_eq!(
+            evidence["required"],
+            json!([
+                "instance",
+                "reproduction",
+                "lhs_lower_bound",
+                "rhs_upper_bound"
+            ])
+        );
+        for key in ["instance", "reproduction"] {
+            assert_eq!(evidence["properties"][key], bounded(2048));
+        }
+        for key in ["lhs_lower_bound", "rhs_upper_bound"] {
+            assert_eq!(
+                evidence["properties"][key],
+                json!({"type":"integer","minimum":0,"maximum":9_007_199_254_740_991_u64})
+            );
         }
     }
 

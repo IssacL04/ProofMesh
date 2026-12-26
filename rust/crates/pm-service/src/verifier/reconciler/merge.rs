@@ -1,5 +1,5 @@
 use super::*;
-use crate::verifier::assembly::assemble_task;
+use crate::verifier::assembly::{assemble_task, MERGED_PROOF_TOO_LARGE};
 use pm_data::MergeTaskRepository;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -80,6 +80,20 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
         };
         let module = match assemble_task(&task) {
             Ok(module) => module,
+            Err(error) if error.to_string() == MERGED_PROOF_TOO_LARGE => {
+                let promoted = self
+                    .repo
+                    .promote_task_to_multi_file(&task.task_id, task.merge_version)
+                    .await
+                    .map_err(DataError::into_domain)?;
+                tracing::info!(
+                    task_id = %task.task_id,
+                    merge_version = task.merge_version,
+                    promoted,
+                    "whole-task assembled source exceeded 2 MiB; promoted to multi_file merge mode"
+                );
+                return Ok(());
+            }
             Err(error) => {
                 self.repo
                     .finish_merge(&task, Err(&error.to_string()))
@@ -133,17 +147,47 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     allow_sorry: false,
                     submitter_member_id: None,
                 };
-                self.api.enqueue_trusted_lean(&payload).await?;
-                self.schedule_merge_retry(
-                    &task.task_id,
-                    &generation,
-                    attempt,
-                    false,
-                    Some(PENDING_POLL_MIN_INTERVAL),
-                    fixed_now.unwrap_or_else(now_epoch_seconds),
-                )
-                .await?;
-                return Ok(());
+                match self.api.enqueue_trusted_lean(&payload).await {
+                    Ok(_) => {
+                        self.schedule_merge_retry(
+                            &task.task_id,
+                            &generation,
+                            attempt,
+                            false,
+                            Some(PENDING_POLL_MIN_INTERVAL),
+                            fixed_now.unwrap_or_else(now_epoch_seconds),
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    Err(error) if is_same_host_plan_size_rejection(&error) => {
+                        let promoted = self
+                            .repo
+                            .promote_task_to_multi_file(&task.task_id, task.merge_version)
+                            .await
+                            .map_err(DataError::into_domain)?;
+                        tracing::info!(
+                            task_id = %task.task_id,
+                            merge_version = task.merge_version,
+                            promoted,
+                            %error,
+                            "same-host merge plan exceeded 2 MiB; promoted to multi_file merge mode"
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        self.schedule_merge_retry(
+                            &task.task_id,
+                            &generation,
+                            attempt,
+                            false,
+                            None,
+                            fixed_now.unwrap_or_else(now_epoch_seconds),
+                        )
+                        .await?;
+                        return Err(error);
+                    }
+                }
             }
             Err(err) => {
                 self.schedule_merge_retry(
@@ -181,9 +225,20 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 verified: false,
                 ref outcome,
                 failure_class: Some(ref class),
+                ref receipt_json,
                 ..
             }) if outcome == "failed" && class == "proof_rejected" => {
-                Err("trusted verifier rejected the merged Lean module")
+                let detail = receipt_json
+                    .get("detail")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(2000).collect::<String>());
+                let err_msg = match detail {
+                    Some(d) => format!("trusted verifier rejected the merged Lean module: {d}"),
+                    None => "trusted verifier rejected the merged Lean module".to_string(),
+                };
+                Err(err_msg)
             }
             Ok(status) => {
                 let (outcome, failure_class) = match status {
@@ -212,9 +267,13 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 return Ok(());
             }
         };
+        let merge_outcome = match &result {
+            Ok((src, id)) => Ok((*src, *id)),
+            Err(msg) => Err(msg.as_str()),
+        };
         let applied = self
             .repo
-            .finish_merge(&task, result)
+            .finish_merge(&task, merge_outcome)
             .await
             .map_err(DataError::into_domain)?;
         tracing::info!(task_id=%task.task_id,request_id=%id,applied,passed=result.is_ok(),"whole-task Lean preflight");
@@ -234,6 +293,8 @@ mod tests {
         task: Arc<Mutex<Option<MergeTask>>>,
         retries: Arc<Mutex<HashMap<String, MergeRetryRecord>>>,
         finished: Arc<Mutex<Vec<(String, bool)>>>,
+        finished_reasons: Arc<Mutex<Vec<Option<String>>>>,
+        promoted: Arc<Mutex<Vec<(String, i32)>>>,
     }
 
     #[async_trait]
@@ -255,6 +316,10 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push((task.task_id.clone(), result.is_ok()));
+            self.finished_reasons
+                .lock()
+                .unwrap()
+                .push(result.err().map(str::to_owned));
             self.task.lock().unwrap().take();
             self.retries.lock().unwrap().remove(&task.task_id);
             Ok(true)
@@ -312,12 +377,27 @@ mod tests {
             self.retries.lock().unwrap().remove(task_id);
             Ok(())
         }
+
+        async fn promote_task_to_multi_file(
+            &self,
+            task_id: &str,
+            merge_version: i32,
+        ) -> Result<bool, DataError> {
+            self.promoted
+                .lock()
+                .unwrap()
+                .push((task_id.to_owned(), merge_version));
+            self.retries.lock().unwrap().remove(task_id);
+            self.task.lock().unwrap().take();
+            Ok(true)
+        }
     }
 
     struct ScriptedMergeApi {
         polls: Mutex<VecDeque<Result<TrustedJobStatus, DomainError>>>,
         enqueued: Mutex<Vec<String>>,
         polled: Mutex<Vec<String>>,
+        enqueue_error: Mutex<Option<DomainError>>,
     }
 
     #[async_trait]
@@ -329,6 +409,9 @@ mod tests {
             &self,
             payload: &VerifierLeanPayload,
         ) -> Result<String, DomainError> {
+            if let Some(error) = self.enqueue_error.lock().unwrap().take() {
+                return Err(error);
+            }
             self.enqueued
                 .lock()
                 .unwrap()
@@ -396,6 +479,7 @@ mod tests {
             ])),
             enqueued: Mutex::new(vec![]),
             polled: Mutex::new(vec![]),
+            enqueue_error: Mutex::new(None),
         });
 
         let replica_a = ExternalVerifierBridge::new(repo.clone(), api.clone());
@@ -443,5 +527,32 @@ mod tests {
             vec![("L-ha-1".into(), true)]
         );
         assert!(repo.retries.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn deterministic_oversized_same_host_enqueue_promotes_to_multi_file() {
+        let repo = MemMergeRepo::default();
+        *repo.task.lock().unwrap() = Some(sample_merge_task(1));
+        let api = Arc::new(ScriptedMergeApi {
+            polls: Mutex::new(VecDeque::from([Err(DomainError::NotFound(
+                "absent".into(),
+            ))])),
+            enqueued: Mutex::new(vec![]),
+            polled: Mutex::new(vec![]),
+            enqueue_error: Mutex::new(Some(DomainError::BadRequest(
+                "assembled same-host Lean plan is 2097153 bytes, exceeds 2097152 bytes".into(),
+            ))),
+        });
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api);
+
+        bridge
+            .reconcile_merge_locked(&mut String::new(), "lean4:l1", "lean436", Some(100.0))
+            .await
+            .unwrap();
+
+        assert!(repo.finished.lock().unwrap().is_empty());
+        assert_eq!(*repo.promoted.lock().unwrap(), vec![("L-ha-1".into(), 1)]);
+        assert!(repo.retries.lock().unwrap().is_empty());
+        assert!(repo.task.lock().unwrap().is_none());
     }
 }

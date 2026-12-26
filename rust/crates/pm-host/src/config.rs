@@ -11,7 +11,7 @@ use std::time::Duration;
 use pm_domain::{sanitize_build_commit, sanitize_deployed_at, sanitize_origin};
 use pm_router::{RouteGroup, TrafficConfig};
 use pm_service::live::tiers::TierRules;
-use pm_service::verifier::ExternalVerifierConfig;
+use pm_service::verifier::{ExternalVerifierConfig, MultiMergeConfig};
 
 pub(crate) mod observability;
 mod parsing;
@@ -80,6 +80,7 @@ pub struct HostConfig {
     pub timeout: Duration,
     pub traffic: TrafficConfig,
     pub public_live_cache: Duration,
+    pub private_live_cache: Duration,
     pub l1_sandbox: String,
     pub unsafe_host_l1: bool,
     pub tier_overrides: TierRules,
@@ -126,6 +127,7 @@ pub struct HostConfig {
     pub external_verifier: Option<ExternalVerifierConfig>,
     pub delivery_verifiers: Vec<(String, ExternalVerifierConfig)>,
     pub verifier_quarantine_token: Option<String>,
+    pub multi_merge: Option<MultiMergeConfig>,
 }
 
 impl HostConfig {
@@ -208,6 +210,24 @@ impl HostConfig {
                 value
             }
             None => DEFAULT_PUBLIC_LIVE_CACHE_SECS as f64,
+        };
+        let public_live_cache = Duration::from_secs_f64(public_live_cache_secs);
+        let private_live_cache = match lookup("PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS")
+            .map(|raw| raw.trim().to_string())
+            .filter(|raw| !raw.is_empty())
+        {
+            Some(raw) => {
+                let value = raw.parse::<f64>().map_err(|error| {
+                    format!("invalid PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS {raw:?}: {error}")
+                })?;
+                if !value.is_finite() || !(0.0..=3600.0).contains(&value) {
+                    return Err(format!(
+                        "PROOFMESH_RUST_PRIVATE_LIVE_CACHE_SECS {raw:?} must be between 0 and 3600"
+                    ));
+                }
+                Duration::from_secs_f64(value)
+            }
+            None => public_live_cache.min(Duration::from_secs(2)),
         };
 
         let l1_sandbox = match lookup("PROOFMESH_RUST_L1_SANDBOX")
@@ -519,6 +539,11 @@ impl HostConfig {
         let external_verifier = verifier::parse_external_verifier(&lookup)?;
         let verifier_quarantine_token =
             verifier::parse_verifier_quarantine_token(&lookup, external_verifier.as_ref())?;
+        let multi_merge = verifier::parse_multi_merge_config(
+            &lookup,
+            external_verifier.as_ref(),
+            verifier_quarantine_token.as_deref(),
+        )?;
         let delivery_verifiers = verifier::parse_delivery_verifiers(
             &lookup,
             external_verifier.as_ref(),
@@ -568,7 +593,8 @@ impl HostConfig {
             routes,
             timeout: Duration::from_secs(timeout_secs),
             traffic: traffic_config(&lookup)?,
-            public_live_cache: Duration::from_secs_f64(public_live_cache_secs),
+            public_live_cache,
+            private_live_cache,
             l1_sandbox,
             unsafe_host_l1: flag(&lookup, "PROOFMESH_RUST_UNSAFE_HOST_L1"),
             tier_overrides,
@@ -617,6 +643,7 @@ impl HostConfig {
             external_verifier,
             delivery_verifiers,
             verifier_quarantine_token,
+            multi_merge,
         })
     }
 }

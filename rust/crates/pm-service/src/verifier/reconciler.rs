@@ -11,8 +11,8 @@ mod replan;
 use super::{
     assembly::assemble_leaf_obligation,
     client::{
-        is_valid_verifier_identifier, ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload,
-        VerifierRequestEnvelope,
+        extract_peak_rss_mb, is_same_host_plan_size_rejection, is_valid_verifier_identifier,
+        ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
     },
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
     McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
@@ -345,6 +345,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 failure_class,
                 detail,
                 worker_id,
+                peak_rss_mb,
             }) => {
                 // Draft results are unsigned and NEVER commit proofs.
                 let (ok, compiler_checked, execution_class, retryable) = match outcome.as_str() {
@@ -385,6 +386,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 });
                 if let Some(wid) = worker_id {
                     payload["verifier_worker_id"] = json!(wid);
+                }
+                if let Some(rss) = peak_rss_mb {
+                    payload["peak_rss_mb"] = json!(rss);
                 }
                 let refund_verify_attempt =
                     job.operation == "verify_draft" && !compiler_checked && retryable;
@@ -578,6 +582,9 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 });
                 if let Some(wid) = verifier_worker_id {
                     result_val["verifier_worker_id"] = json!(wid);
+                }
+                if let Some(rss) = extract_peak_rss_mb(&receipt_json) {
+                    result_val["peak_rss_mb"] = json!(rss);
                 }
                 let result_json = result_val.to_string();
                 let refund_verify_attempt = is_draft && !compiler_checked && retryable;

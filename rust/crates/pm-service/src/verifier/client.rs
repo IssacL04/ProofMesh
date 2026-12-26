@@ -29,6 +29,15 @@ const SIGNING_DOMAIN: &[u8] = b"pm-verifier-v1\n";
 const MAX_RESPONSE_BYTES: usize = 262_144;
 /// Matches `pm-worker::service::plan::MAX_PLAN_BYTES` (2 MiB total JSON plan).
 pub const MAX_SAME_HOST_PLAN_BYTES: usize = 2 * 1024 * 1024;
+const SAME_HOST_PLAN_SIZE_ERROR_PREFIX: &str = "assembled same-host Lean plan is ";
+
+pub(crate) fn is_same_host_plan_size_rejection(error: &DomainError) -> bool {
+    matches!(
+        error,
+        DomainError::BadRequest(message)
+            if message.starts_with(SAME_HOST_PLAN_SIZE_ERROR_PREFIX)
+    )
+}
 
 /// Optional same-host local `PM_VERIFY_PLANS` configuration. When set, the Host
 /// writes a complete `LeanPlan` JSON atomically to `plans_dir` and calls
@@ -173,6 +182,7 @@ pub enum TrustedJobStatus {
         failure_class: Option<String>,
         detail: Option<String>,
         worker_id: Option<String>,
+        peak_rss_mb: Option<f64>,
     },
     Exhausted,
 }
@@ -283,6 +293,22 @@ pub fn is_valid_lean_toolchain(value: &str) -> bool {
     }
 }
 
+pub(crate) fn extract_peak_rss_mb_from_map(map: &serde_json::Map<String, Value>) -> Option<f64> {
+    map.get("peak_rss_mb")
+        .and_then(Value::as_f64)
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .or_else(|| {
+            map.get("peak_rss_kb")
+                .and_then(Value::as_u64)
+                .filter(|&kb| kb > 0)
+                .map(|kb| ((kb as f64 / 1024.0) * 100.0).round() / 100.0)
+        })
+}
+
+pub(crate) fn extract_peak_rss_mb(value: &Value) -> Option<f64> {
+    value.as_object().and_then(extract_peak_rss_mb_from_map)
+}
+
 fn valid_lease_id(value: &str) -> bool {
     value.strip_prefix("lease-").is_some_and(|seq| {
         seq.len() == 16
@@ -350,11 +376,13 @@ pub fn verify_signed_status(
                 .and_then(Value::as_str)
                 .filter(|id| is_valid_verifier_identifier(id))
                 .map(ToOwned::to_owned);
+            let peak_rss_mb = extract_peak_rss_mb_from_map(draft);
             return Ok(TrustedJobStatus::DraftCompleted {
                 outcome,
                 failure_class,
                 detail,
                 worker_id,
+                peak_rss_mb,
             });
         }
         "completed" => {}

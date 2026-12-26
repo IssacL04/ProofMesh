@@ -46,6 +46,10 @@ fn attach_mcp_headers(response: &mut Response, tools_hash: Option<&str>) {
         HeaderName::from_static("x-proofmesh-version"),
         HeaderValue::from_static(HOST_VERSION),
     );
+    response.headers_mut().insert(
+        HeaderName::from_static("x-proofmesh-client-version"),
+        HeaderValue::from_static(pm_domain::RECOMMENDED_CLIENT_VERSION),
+    );
     if let Some(hash) = tools_hash {
         if let Ok(value) = HeaderValue::from_str(hash) {
             response
@@ -75,8 +79,7 @@ fn mcp_parse_error_response(tools_hash: Option<&str>) -> Response {
 }
 
 fn mcp_preflight_authorized(message: &Value, session: &pm_service::mcp::McpSession) -> bool {
-    // Query::mcp currently recognizes only legacy Planner reads and shared
-    // views that resolve to Planner tools in the MCP dispatcher. The dispatcher
+    // Query::mcp recognizes only views that require Planner access. The dispatcher
     // validates this JSON-RPC envelope before it performs tool RBAC.
     let Some(object) = message.as_object() else {
         return false;

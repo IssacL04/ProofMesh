@@ -13,12 +13,13 @@
 //!   in helpers and normalizes `@[simp]` -> `@[local simp]` across all fragments.
 
 mod merge;
+pub mod multi_file;
 mod v4_glue;
 use crate::mcp::skeleton::{
-    check_child_statement_attributes, check_scoped_fragment, mask_lean_comments_and_strings,
-    validate_module_names, visible_lean_source,
+    check_child_statement_attributes, check_multi_file_fragment, check_scoped_fragment,
+    mask_lean_comments_and_strings, validate_module_names, visible_lean_source,
 };
-pub use merge::assemble_task;
+pub use merge::{assemble_task, MERGED_PROOF_TOO_LARGE};
 use pm_domain::{
     ChildNodeSpec, DecompositionVerificationContext, DomainError, LeafDependencyStatement,
     LeafVerificationContext,
@@ -28,7 +29,9 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 pub use v4_glue::assemble_v4_glue_delivery;
 
-/// Only the emitted UTF-8 source is subject to this whole-task limit.
+/// Maximum single-file UTF-8 Lean source size accepted by the L1/single-file verifier.
+/// Tasks whose combined fragments exceed this threshold automatically route to
+/// multi-file Lake verification (`multi_file` mode).
 pub(crate) const MAX_MERGED_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Assembled Lean 4 source file, frozen theorem signature, effective imports,
@@ -497,6 +500,11 @@ pub fn assemble_leaf_obligation(
         "proofMeshFrozenType"
     };
     if has_helpers {
+        if use_root_section && helper_declares_goal(helpers) {
+            return Err(DomainError::BadRequest(
+                "helpers must not declare `goal` on a root leaf because whole-task merge reserves `theorem goal` inside the node namespace".into(),
+            ));
+        }
         let mut contract_parts: Vec<String> = dep_entries.into_iter().map(|(_, ty)| ty).collect();
         contract_parts.push(explicit_prop_type);
         let contract = contract_parts.join(" → ");
@@ -533,6 +541,12 @@ pub fn assemble_leaf_obligation(
         source.push_str("\nend\n");
     }
 
+    if source.len() > MAX_MERGED_SOURCE_BYTES {
+        return Err(DomainError::BadRequest(format!(
+            "assembled Lean obligation ({} bytes) exceeds 2 MiB merge limit ({MAX_MERGED_SOURCE_BYTES} bytes); shorten proof_body/helpers or decompose further",
+            source.len()
+        )));
+    }
     let content_sha256 = hex::encode(Sha256::digest(source.as_bytes()));
     Ok(AssembledLeanLeaf {
         source,
@@ -541,6 +555,22 @@ pub fn assemble_leaf_obligation(
         allowed_imports,
         content_sha256,
     })
+}
+
+fn helper_declares_goal(helpers: &str) -> bool {
+    let Ok(visible) = visible_lean_source(helpers) else {
+        return false;
+    };
+    let mut words = visible
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '.' | '\''))
+        .filter(|w| !w.is_empty())
+        .peekable();
+    while let Some(word) = words.next() {
+        if matches!(word, "theorem" | "lemma" | "def" | "abbrev") && words.peek() == Some(&"goal") {
+            return true;
+        }
+    }
+    false
 }
 
 /// Assembles a standalone Lean 4 decomposition glue verification file for an

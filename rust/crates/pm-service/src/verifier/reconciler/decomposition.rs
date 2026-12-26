@@ -68,6 +68,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         worker: Option<&str>,
         now: f64,
     ) -> Result<PublicVerificationJobRecord, DomainError> {
+        let started = Instant::now();
         let plan: InlinePlan = match serde_json::from_str(&job.payload_json) {
             Ok(plan) => plan,
             Err(err) => {
@@ -123,6 +124,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         if verified {
             if let Ok((mut rewritten, assembled)) = plan.assemble(&ctx) {
                 if assembled.content_sha256 == request.content_sha256 {
+                    let now = now + started.elapsed().as_secs_f64();
                     rewritten.now = now;
                     let record = self
                         .repo
@@ -662,6 +664,8 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 original: input.commit_req,
                 auto_close: ids,
             };
+            // Inlining adds helpers and bindings. Keep the already reserved
+            // original plan if the optional rewrite exceeds the 2 MiB single-node limit.
             if let Ok((rewritten, candidate)) = plan.assemble(&ctx) {
                 let request = &mut lean_payload.request;
                 request.request_id = format!("pminline-{}", &job_id[3..]);

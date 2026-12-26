@@ -24,6 +24,7 @@ fn unused_domain<T>() -> Result<T, DomainError> {
 struct InMemoryPlannerRepo {
     settings: Arc<Mutex<BTreeMap<String, RuntimeSettingRecord>>>,
     created_tasks: Arc<Mutex<Vec<String>>>,
+    policy_updates: Arc<Mutex<Vec<UpdateTaskPolicyDbParams>>>,
 }
 
 impl InMemoryPlannerRepo {
@@ -44,6 +45,10 @@ impl InMemoryPlannerRepo {
 
     fn created_count(&self) -> usize {
         self.created_tasks.lock().unwrap().len()
+    }
+
+    fn last_policy_update(&self) -> UpdateTaskPolicyDbParams {
+        self.policy_updates.lock().unwrap().last().cloned().unwrap()
     }
 }
 
@@ -101,9 +106,21 @@ impl PlannerWriteRepository for InMemoryPlannerRepo {
     async fn review_count_counterexample(
         &self,
         _: &PlannerActor,
-        _: &ReviewCountCounterexampleRequest,
+        req: &ReviewCountCounterexampleRequest,
     ) -> Result<ReviewCountCounterexampleResult, DomainError> {
-        unused_domain()
+        assert_eq!(req.review_note, "reproduced n=38");
+        Ok(ReviewCountCounterexampleResult {
+            node_id: req.node_id.clone(),
+            version: 1,
+            failure_id: req.failure_id,
+            disposition: if req.confirm {
+                "CONFIRMED"
+            } else {
+                "DISMISSED"
+            }
+            .into(),
+            status: if req.confirm { "NEEDS_REPLAN" } else { "OPEN" }.into(),
+        })
     }
 
     async fn create_root_task(
@@ -132,6 +149,7 @@ impl PlannerWriteRepository for InMemoryPlannerRepo {
         &self,
         params: &UpdateTaskPolicyDbParams,
     ) -> Result<TaskPolicyMetadata, DomainError> {
+        self.policy_updates.lock().unwrap().push(params.clone());
         Ok(TaskPolicyMetadata {
             task_id: params.task_id.clone(),
             module_name: "Demo.Task".into(),
@@ -679,6 +697,49 @@ async fn create_task_prevents_named_planner_owner_spoofing() {
 }
 
 #[tokio::test]
+async fn update_task_policy_normalizes_expected_co_planners_and_requires_update() {
+    let repo = InMemoryPlannerRepo::default();
+    let svc = PlannerWriteService::new(repo.clone());
+    let actor = PlannerActor {
+        role: "planner".into(),
+        member_id: Some("Alice".into()),
+    };
+
+    let updated = svc
+        .update_task_policy(
+            &actor,
+            UpdateTaskPolicyInput {
+                task_id: "task_1".into(),
+                co_planners: Some(vec![" bob ".into(), "bob".into()]),
+                expected_co_planners: Some(vec![" lin ".into(), "lin".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated.task_id, "task_1");
+    let params = repo.last_policy_update();
+    assert_eq!(params.co_planners, Some(vec!["bob".into()]));
+    assert_eq!(params.expected_co_planners, Some(vec!["lin".into()]));
+
+    let err = svc
+        .update_task_policy(
+            &actor,
+            UpdateTaskPolicyInput {
+                task_id: "task_1".into(),
+                expected_co_planners: Some(vec!["lin".into()]),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(
+        err,
+        DomainError::BadRequest("expected_co_planners requires a co_planners update".into())
+    );
+}
+
+#[tokio::test]
 async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
     let repo = InMemoryPlannerRepo::default();
     let backend = Arc::new(PlannerToolsBridge { repo: repo.clone() });
@@ -707,12 +768,6 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
         }
     };
 
-    let create_args = json!({
-        "task_id": "t_mcp_1",
-        "root_node_id": "root_mcp_1",
-        "module_name": "Demo.Mcp",
-        "frozen_statement": "theorem goal : True",
-    });
     let manage_create_args = json!({
         "action": "create",
         "task_id": "t_mcp_2",
@@ -723,10 +778,7 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
 
     // 1. Named planner with planner_can_create_tasks = false -> rejected at MCP gate.
     let disabled_planner = session_with(Some("PlanA"), Some("planner"), false);
-    for (tool, args) in [
-        ("create_task", create_args.clone()),
-        ("manage_task", manage_create_args.clone()),
-    ] {
+    for (tool, args) in [("manage_task", manage_create_args.clone())] {
         let reply = call(&disabled_planner, tool, args).await;
         assert_eq!(reply["error"]["code"], -32003, "{tool}: {reply}");
         assert_eq!(
@@ -746,10 +798,7 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
     // 2. Runtime setting = false rejects even if session flag was not refreshed.
     repo.set_setting(PLANNER_CAN_CREATE_TASKS, "false", 1);
     let stale_planner = session_with(Some("PlanA"), Some("planner"), true);
-    for (tool, args) in [
-        ("create_task", create_args.clone()),
-        ("manage_task", manage_create_args.clone()),
-    ] {
+    for (tool, args) in [("manage_task", manage_create_args.clone())] {
         let reply = call(&stale_planner, tool, args).await;
         assert_eq!(reply["result"]["isError"], true, "{tool}: {reply}");
         assert_eq!(
@@ -762,10 +811,7 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
     let admin = session_with(Some("Ops"), Some("admin"), false);
     let host = session_with(None, Some("planner"), false);
     for session in [&admin, &host] {
-        for (tool, args) in [
-            ("create_task", create_args.clone()),
-            ("manage_task", manage_create_args.clone()),
-        ] {
+        for (tool, args) in [("manage_task", manage_create_args.clone())] {
             let reply = call(session, tool, args).await;
             assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
         }
@@ -773,10 +819,7 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
 
     // 4. Prover is rejected regardless of flag.
     let prover = session_with(Some("Ada"), Some("prover"), true);
-    for (tool, args) in [
-        ("create_task", create_args.clone()),
-        ("manage_task", manage_create_args.clone()),
-    ] {
+    for (tool, args) in [("manage_task", manage_create_args.clone())] {
         let reply = call(&prover, tool, args).await;
         assert_eq!(reply["error"]["code"], -32003, "{tool}: {reply}");
     }
@@ -784,12 +827,61 @@ async fn mcp_dispatch_create_task_and_manage_task_respect_planner_permission() {
     // 5. Runtime setting cleared / enabled + session flag true -> named planner succeeds.
     repo.clear_setting(PLANNER_CAN_CREATE_TASKS);
     let enabled_planner = session_with(Some("PlanA"), Some("planner"), true);
-    for (tool, args) in [
-        ("create_task", create_args),
-        ("manage_task", manage_create_args),
-    ] {
+    for (tool, args) in [("manage_task", manage_create_args)] {
         let reply = call(&enabled_planner, tool, args).await;
         assert_eq!(reply["result"]["isError"], false, "{tool}: {reply}");
     }
-    assert_eq!(repo.created_count(), 6);
+    assert_eq!(repo.created_count(), 3);
+}
+
+#[tokio::test]
+async fn review_count_counterexample_validates_actor_and_payload_and_delegates() {
+    let svc = PlannerWriteService::new(InMemoryPlannerRepo::default());
+    let prover = PlannerActor {
+        member_id: Some("Ada".into()),
+        role: "prover".into(),
+    };
+    let planner = PlannerActor {
+        member_id: Some("PlanA".into()),
+        role: "planner".into(),
+    };
+    let review = ReviewCountCounterexampleRequest {
+        node_id: "n_1".into(),
+        failure_id: 42,
+        confirm: true,
+        review_note: "  reproduced \u{200b}n=38  ".into(),
+        now: 10.0,
+    };
+    assert!(matches!(
+        svc.review_count_counterexample(&prover, &review).await,
+        Err(DomainError::Forbidden(_))
+    ));
+    for invalid in [
+        ReviewCountCounterexampleRequest {
+            failure_id: 0,
+            ..review.clone()
+        },
+        ReviewCountCounterexampleRequest {
+            review_note: " \u{200b} ".into(),
+            ..review.clone()
+        },
+        ReviewCountCounterexampleRequest {
+            review_note: format!("pmi_{}", "a".repeat(24)),
+            ..review.clone()
+        },
+    ] {
+        assert!(matches!(
+            svc.review_count_counterexample(&planner, &invalid).await,
+            Err(DomainError::BadRequest(_))
+        ));
+    }
+    let res = svc
+        .review_count_counterexample(&planner, &review)
+        .await
+        .unwrap();
+    assert_eq!(res.node_id, review.node_id);
+    assert_eq!(res.failure_id, review.failure_id);
+    assert_eq!(res.version, 1);
+    assert_eq!(res.disposition, "CONFIRMED");
+    assert_eq!(res.status, "NEEDS_REPLAN");
 }

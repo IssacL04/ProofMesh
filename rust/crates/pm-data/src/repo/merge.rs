@@ -83,9 +83,13 @@ async fn lock_task_merge_retry(
 }
 
 mod load;
+pub mod multi_file;
+pub use multi_file::{
+    MultiMergeRepository, MultiMergeTopologySnapshot, MULTI_MERGE_EXPORT_FORMAT_VERSION,
+};
 
 // Global lock order `nodes -> tasks`: acquire `FOR KEY SHARE` on the root node
-// before `UPDATE tasks` (`FOR NO KEY UPDATE`) so the subsequent `verifications`
+// before locking the task row so the subsequent `verifications`
 // FK check on `nodes(root.id)` cannot invert lock order against Planner
 // `nodes FOR UPDATE -> tasks` transactions (`40P01`).
 const LOCK_MERGE_ROOT_FOR_KEY_SHARE: &str = "SELECT 1 FROM nodes WHERE node_id = $1 FOR KEY SHARE";
@@ -134,12 +138,18 @@ impl PgRepositories {
                 .fetch_optional(&mut *tx)
                 .await?;
         }
+        // A planner can reopen a leaf without changing merge_version. Wait here
+        // so the UPDATE's node checks get a fresh READ COMMITTED snapshot.
+        sqlx::query("SELECT 1 FROM tasks WHERE task_id = $1 FOR UPDATE")
+            .bind(&task.task_id)
+            .fetch_optional(&mut *tx)
+            .await?;
         let (status, source, error) = match result {
             Ok((source, _)) => ("PREFLIGHT_PASSED", Some(source), None),
             Err(reason) => ("MERGE_FAILED", None, Some(reason)),
         };
         let applied = sqlx::query(
-            "UPDATE tasks t SET status=$3,merged_source=$4,merge_error=$5
+            "UPDATE tasks t SET status=$3,merged_source=$4,merged_manifest_json=NULL,merge_error=$5
              WHERE task_id=$1 AND merge_version=$2 AND status IN ('ACTIVE','MERGED') AND backend='lean'
                AND frozen_statement=$6 AND module_name=$7
                AND EXISTS (SELECT 1 FROM nodes n WHERE n.task_id=t.task_id
@@ -317,6 +327,15 @@ pub trait MergeTaskRepository: Send + Sync {
         task: &MergeTask,
         result: Result<(&str, &str), &str>,
     ) -> Result<bool, DataError>;
+    /// Automatically promote an oversized task from `single_file` to `multi_file`
+    /// merge mode instead of marking it `MERGE_FAILED`.
+    async fn promote_task_to_multi_file(
+        &self,
+        _task_id: &str,
+        _merge_version: i32,
+    ) -> Result<bool, DataError> {
+        Ok(false)
+    }
     async fn prepare_merge_retry(
         &self,
         task_id: &str,
@@ -358,6 +377,14 @@ impl MergeTaskRepository for PgRepositories {
         result: Result<(&str, &str), &str>,
     ) -> Result<bool, DataError> {
         PgRepositories::finish_merge(self, task, result).await
+    }
+
+    async fn promote_task_to_multi_file(
+        &self,
+        task_id: &str,
+        merge_version: i32,
+    ) -> Result<bool, DataError> {
+        PgRepositories::promote_task_to_multi_file(self, task_id, merge_version).await
     }
 
     async fn prepare_merge_retry(

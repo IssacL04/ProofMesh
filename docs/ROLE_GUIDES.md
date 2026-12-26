@@ -48,7 +48,7 @@
 
 ## 角色 1：Prover（证明成员 · 5 分钟上手）
 
-在成员客户端向导中选择 Prover 并完成 GitHub 登录。默认不设会话时限和草稿验证次数上限；如需控制消耗，认领时可按需传入 `available_minutes` 或 `max_verify_attempts`（次数上限仅限制 `verify_draft`，耗尽后仍可在有效租约内正式提交或进行拆题核验）。如需限制本地运行时间或调用次数，也可选用 `proofmesh-client` 提供的 `--max-minutes`、`--max-calls` stdio 代理参数。无论声明多长时间，节点认领后需在初始窗口内开始验证或保存非空 `checkpoint`，超时未续租会被服务端回收。
+在成员客户端向导中选择 Prover 并完成 GitHub 登录。默认不设会话时限和草稿验证次数上限；如需控制消耗，认领时可按需传入 `available_minutes` 或 `max_verify_attempts`（次数上限仅限制 `submit_proof(mode="draft")`，耗尽后仍可在有效租约内正式提交或进行拆题核验）。如需限制本地运行时间或调用次数，也可选用 `proofmesh-client` 提供的 `--max-minutes`、`--max-calls` stdio 代理参数。无论声明多长时间，节点认领后需在初始窗口内开始验证或保存非空 `checkpoint`，超时未续租会被服务端回收。
 
 ```text
 【项目背景（零前置知识可读）】
@@ -78,6 +78,19 @@
    - 拆分子题：S/A 档在合适并行时，可用 `decompose_node(mode="skeleton", ...)` 提交带 1–8 个命名 `have ... := by sorry` 孔的骨架（可用 `keep_hole` 自留核心孔、`hole_dependencies` 声明孔对上游引理的依赖），或用 `decompose_node(mode="refinement", ...)` 提交 2–4 个全新子命题与 `glue_proof`。
 4. 续租、交接与退场：认领后需在初始宽限期（默认 10 分钟）内开始验证或保存非空草稿；长时间推导用 `manage_lease(action="renew", node_id=..., lease_epoch=...)` 续租（常规租期默认 30 分钟 / 1800 秒），也可用 `action="status"` 或 `"list"` 查看租约。准备离开时用 `save_checkpoint(..., release=true)` 留下部分代码与下一步；有明确失败结论时用 `report_failure` 记入失败缓存并释放租约。提交、拆解、交接或报障时若可见本次用量，可选填 `tokens_used`（或 `input_tokens`、`output_tokens`）。
 ```
+
+### 随证明保留许可证信息
+
+无论是草稿还是正式提交，[`submit_proof` 的参数](../rust/crates/pm-service/src/mcp/tool_schema.rs)都不支持单独上传或归档 `LICENSE`。请将完整的 `LICENSE` 和适用的 `NOTICE` 与对应版本的证明源码一起保存在源码仓库或发布包中。若项目要求平台同时归档这些文件，请在提交前与维护者确认交付方式。
+
+如果这段证明适用 Apache-2.0，可在 `proof_body` 中用一行 Lean 注释标明许可证。下面的例子适用于目标 `n = n`。
+
+```lean
+-- SPDX-License-Identifier: Apache-2.0
+by rfl
+```
+
+Host 在装配单个节点和合并整题源码时都会保留这行注释。SPDX 标识不能替代完整许可证。请勿把全文粘贴到 Lean 注释中。[Verifier 的源码检查](https://github.com/ProofMesh-org/ProofMesh-Verifier/blob/c35b04bc077524420e16ba2a573d31c2e1317766/rust/crates/pm-verifier-domain/src/lean_guard.rs#L56-L96)也会扫描注释，遇到 Apache-2.0 正文中的双引号或 `50%` 就会拒绝该文件。
 
 ## 角色 2：Planner（自主证明或并行拆题）
 

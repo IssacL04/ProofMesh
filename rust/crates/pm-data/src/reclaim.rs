@@ -30,41 +30,79 @@ impl LeaseReclaimer for PgRepositories {
         let mut after_guard = None;
         loop {
             let mut tx = self.pool.begin_read_write().await?;
-            let acquired: bool = sqlx::query_scalar(
-                "SELECT pg_try_advisory_xact_lock(hashtext('pm_lease_reclaim'), hashtext(current_schema()))",
+            let batch = run_reclaim_batch(
+                &mut tx,
+                &self.notify_channel,
+                now,
+                !report.acquired_lock,
+                &mut after_node,
+                &mut after_guard,
             )
-            .fetch_one(&mut *tx)
-            .await?;
-            if !acquired {
-                tx.commit().await?;
+            .await;
+            let batch = match batch {
+                Ok(batch) => batch,
+                Err(err) => {
+                    // Dropping the transaction only queues rollback. Finish it before a retry.
+                    let _ = tx.rollback().await;
+                    return Err(err);
+                }
+            };
+            tx.commit().await?;
+            if !batch.acquired_lock {
                 return Ok(report);
             }
-
-            // Page the two queues independently. A locked prefix or a fresh
-            // arrival behind either cursor cannot starve the rest of the sweep.
-            let first = !report.acquired_lock;
-            let expired_nodes = if first || after_node.is_some() {
-                reclaim_nodes(&mut tx, now, &mut after_node).await?
-            } else {
-                0
-            };
-            let expired_dispatch_guards = if first || after_guard.is_some() {
-                reclaim_guards(&mut tx, &mut after_guard).await?
-            } else {
-                0
-            };
-            if expired_nodes > 0 || expired_dispatch_guards > 0 {
-                emit_notify(&mut tx, &self.notify_channel, "reclaimed").await?;
-            }
-            tx.commit().await?;
             report.acquired_lock = true;
-            report.expired_nodes += expired_nodes;
-            report.expired_dispatch_guards += expired_dispatch_guards;
+            report.expired_nodes += batch.expired_nodes;
+            report.expired_dispatch_guards += batch.expired_dispatch_guards;
             if after_node.is_none() && after_guard.is_none() {
                 return Ok(report);
             }
         }
     }
+}
+
+async fn run_reclaim_batch(
+    tx: &mut PgConnection,
+    notify_channel: &str,
+    now: f64,
+    first: bool,
+    after_node: &mut Option<String>,
+    after_guard: &mut Option<String>,
+) -> Result<ReclaimReport, DataError> {
+    let acquired: bool = sqlx::query_scalar(
+        "SELECT pg_try_advisory_xact_lock(hashtext('pm_lease_reclaim'), hashtext(current_schema()))",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    if !acquired {
+        return Ok(ReclaimReport::default());
+    }
+
+    // Page the two queues independently. A locked prefix or a fresh
+    // arrival behind either cursor cannot starve the rest of the sweep.
+    let expired_nodes = if first || after_node.is_some() {
+        reclaim_nodes(tx, now, after_node).await?
+    } else {
+        0
+    };
+    let expired_dispatch_guards = if first || after_guard.is_some() {
+        reclaim_guards(tx, after_guard).await?
+    } else {
+        0
+    };
+    let superseded_proposals = if first {
+        reclaim_stale_proposals(tx, now).await?
+    } else {
+        0
+    };
+    if expired_nodes > 0 || expired_dispatch_guards > 0 || superseded_proposals > 0 {
+        emit_notify(tx, notify_channel, "reclaimed").await?;
+    }
+    Ok(ReclaimReport {
+        acquired_lock: true,
+        expired_nodes,
+        expired_dispatch_guards,
+    })
 }
 
 async fn reclaim_nodes(
@@ -115,6 +153,43 @@ async fn reclaim_guards(
     };
     Ok(released as u64)
 }
+
+async fn reclaim_stale_proposals(tx: &mut PgConnection, now: f64) -> Result<u64, DataError> {
+    let superseded: i64 = sqlx::query_scalar(SUPERSEDE_STALE_PROPOSALS)
+        .bind(now)
+        .bind(BATCH_SIZE as i64)
+        .fetch_one(&mut *tx)
+        .await?;
+    Ok(superseded.max(0) as u64)
+}
+
+const SUPERSEDE_STALE_PROPOSALS: &str = "
+WITH stale AS (
+    SELECT rp.proposal_id
+    FROM replan_proposals rp
+    LEFT JOIN nodes n ON n.node_id = rp.target_node_id
+    WHERE rp.status = 'PENDING'
+      AND (
+          n.node_id IS NULL
+          OR n.status IN ('VERIFIED', 'PRUNED')
+          OR n.version <> rp.target_version
+      )
+    ORDER BY rp.proposal_id
+    LIMIT $2
+    FOR UPDATE OF rp SKIP LOCKED
+), updated AS (
+    UPDATE replan_proposals rp
+    SET status = 'SUPERSEDED',
+        review_note = CASE
+            WHEN rp.review_note = '' THEN 'target node state or version changed'
+            ELSE rp.review_note
+        END,
+        reviewed_at = $1
+    FROM stale
+    WHERE rp.proposal_id = stale.proposal_id
+    RETURNING rp.proposal_id
+)
+SELECT count(*) FROM updated";
 
 const SELECT_EXPIRED_NODES: &str = "
 SELECT node_id

@@ -9,12 +9,14 @@ pub mod web;
 
 pub use admin::AdminControlService;
 
+use crate::auth::{AuthCacheKind, NegativeAuthCache};
 use pm_data::{AccountAdminRepository, AuthRepository, DataError, SchemaMigrationRepository};
 use pm_domain::*;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
+use std::time::Duration;
 
 // ---------------------------------------------------------------------------
 // Hashing, base64url, and pluggable secret generation
@@ -205,6 +207,7 @@ pub struct ProverInstanceService<R> {
     repo: R,
     lease_limit: i64,
     secrets: Arc<dyn SecretGenerator>,
+    expired_pulse_cache: Arc<NegativeAuthCache>,
 }
 
 impl<R: AccountAdminRepository> ProverInstanceService<R> {
@@ -213,6 +216,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
             repo,
             lease_limit,
             secrets: Arc::new(SystemSecretGenerator),
+            expired_pulse_cache: Arc::new(NegativeAuthCache::default()),
         }
     }
 
@@ -221,7 +225,22 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         self
     }
 
+    /// Override the bounded negative cache used to drop repeated expired
+    /// `prover_pulse` heartbeats before opening a read-write DB transaction.
+    pub fn with_negative_cache(mut self, capacity: usize, ttl: Duration) -> Self {
+        self.expired_pulse_cache = Arc::new(NegativeAuthCache::new(capacity, ttl));
+        self
+    }
+
+    fn default_slot_one_agent_id(member_id: &str) -> String {
+        let tag = sha256_hex(&format!("prover-slot-1:{}", member_id.to_ascii_lowercase()));
+        format!("{member_id}:prover-1-{}", &tag[..8])
+    }
+
     fn make_agent_id(&self, member_id: &str, slot: i32) -> Result<String, DomainError> {
+        if slot == 1 {
+            return Ok(Self::default_slot_one_agent_id(member_id));
+        }
         Ok(format!(
             "{member_id}:prover-{slot}-{}",
             self.secrets.token_hex(4)?
@@ -234,7 +253,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         activity: bool,
         now: f64,
     ) -> Result<ProverInstancesSnapshot, DomainError> {
-        let default_agent = self.make_agent_id(member_id, 1)?;
+        let default_agent = Self::default_slot_one_agent_id(member_id);
         let raw = self
             .repo
             .prover_snapshot_raw(member_id, &default_agent, activity, now)
@@ -321,7 +340,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
                         "count must be an integer from 0 to {PROVER_MAX_INSTANCES}"
                     )));
                 }
-                for slot in 1..=(*count) {
+                for slot in 2..=(*count) {
                     pre_generated.push(self.make_agent_id(member_id, slot)?);
                 }
             }
@@ -336,7 +355,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
                 }
             }
         }
-        let default_agent = self.make_agent_id(member_id, 1)?;
+        let default_agent = Self::default_slot_one_agent_id(member_id);
         self.repo
             .prover_configure(member_id, &cmd, &default_agent, &pre_generated)
             .await
@@ -357,7 +376,7 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         let slot = validate_prover_slot(slot)?;
         let token = format!("{PROVER_SESSION_PREFIX}{}", self.secrets.token_urlsafe(32)?);
         let session_hash = sha256_hex(&token);
-        let default_agent = self.make_agent_id(member_id, 1)?;
+        let default_agent = Self::default_slot_one_agent_id(member_id);
         let agent_id = self
             .repo
             .prover_attach(
@@ -370,6 +389,8 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
             )
             .await
             .map_err(DataError::into_domain)?;
+        self.expired_pulse_cache
+            .remove(AuthCacheKind::ProverPulse, &session_hash);
         Ok(ProverAttachResult { agent_id, token })
     }
 
@@ -411,13 +432,29 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
         disconnect: bool,
         now: f64,
     ) -> Result<ProverPulseResult, DomainError> {
-        self.repo
-            .prover_pulse(session_hash, disconnect, now)
-            .await
-            .map_err(|e| match e {
-                DataError::NotFound(msg) => DomainError::Forbidden(msg),
-                other => other.into_domain(),
-            })
+        if self
+            .expired_pulse_cache
+            .contains(AuthCacheKind::ProverPulse, session_hash, now)
+        {
+            return Err(DomainError::Forbidden("Prover session expired".into()));
+        }
+        match self.repo.prover_pulse(session_hash, disconnect, now).await {
+            Ok(result) => {
+                if result.stop {
+                    // `prover_pulse` cleared `session_hash = NULL` in PG; cache
+                    // immediately so straggler heartbeats skip RW transactions.
+                    self.expired_pulse_cache
+                        .insert(AuthCacheKind::ProverPulse, session_hash, now);
+                }
+                Ok(result)
+            }
+            Err(DataError::NotFound(msg)) => {
+                self.expired_pulse_cache
+                    .insert(AuthCacheKind::ProverPulse, session_hash, now);
+                Err(DomainError::Forbidden(msg))
+            }
+            Err(other) => Err(other.into_domain()),
+        }
     }
 }
 

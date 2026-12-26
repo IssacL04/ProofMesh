@@ -268,6 +268,33 @@ impl ExternalVerifierRepository for MemRepo {
         Ok(true)
     }
 
+    async fn expire_missing_replan_job(
+        &self,
+        job: &ExternalVerificationJobRecord,
+        cutoff: f64,
+        result_json: &str,
+        now: f64,
+    ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
+        let mut state = self.0.lock().unwrap();
+        let last = state
+            .replan_resends
+            .get(&job.job_id)
+            .copied()
+            .unwrap_or(job.created_at);
+        let current = state.jobs.get_mut(&job.job_id).unwrap();
+        if current.pending
+            && current.verifier_request_id.starts_with("pending-")
+            && current.verifier_request_json == job.verifier_request_json
+            && last < cutoff
+        {
+            current.status = "DONE".into();
+            current.pending = false;
+            current.result_json = Some(result_json.into());
+            current.updated_at = now;
+        }
+        Ok(Some(current.clone()))
+    }
+
     async fn complete_external_job(
         &self,
         job_id: &str,
@@ -910,6 +937,7 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
             failure_class: None,
             detail: None,
             worker_id: Some("draft-112233445566".into()),
+            peak_rss_mb: None,
         }),
     );
     let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
@@ -955,6 +983,7 @@ async fn verify_draft_routes_through_unified_l1_draft_and_never_commits() {
         failure_class: Some("proof_rejected".into()),
         detail: Some("/tmp/proof.lean:8:4: error: type mismatch\n  expected Nat".into()),
         worker_id: Some("draft-112233445566".into()),
+        peak_rss_mb: None,
     });
     let rejected_job = bridge
         .dispatch_mcp_proof(sample_dispatch(
@@ -1258,6 +1287,7 @@ fn selected_api() -> Arc<FakeApi> {
         failure_class: None,
         detail: None,
         worker_id: None,
+        peak_rss_mb: None,
     });
     api
 }
@@ -2092,6 +2122,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
                 failure_class: Some("environment".into()),
                 detail: Some("failed to create thread".into()),
                 worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
             }),
             0,
         ),
@@ -2102,6 +2133,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
                 failure_class: Some("resource_limit".into()),
                 detail: Some("oom".into()),
                 worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
             }),
             0,
         ),
@@ -2112,6 +2144,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
                 failure_class: Some("timeout".into()),
                 detail: Some("timed out".into()),
                 worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
             }),
             0,
         ),
@@ -2144,6 +2177,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
                 failure_class: None,
                 detail: Some("type mismatch".into()),
                 worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
             }),
             1,
         ),
@@ -2154,6 +2188,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
                 failure_class: None,
                 detail: None,
                 worker_id: Some("w-1".into()),
+                peak_rss_mb: None,
             }),
             1,
         ),
@@ -2264,6 +2299,7 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
             failure_class: Some("environment".into()),
             detail: Some("old epoch env fault".into()),
             worker_id: None,
+            peak_rss_mb: None,
         }),
     );
     let stale_bridge = ExternalVerifierBridge::new(stale_repo.clone(), stale_api);
@@ -2284,4 +2320,61 @@ async fn verify_draft_infra_fault_and_permanent_fault_refund_attempts_while_comp
             .verify_attempts_used,
         1
     );
+}
+
+#[tokio::test]
+async fn auto_close_falls_back_when_rewritten_proof_exceeds_single_node_limit() {
+    let repo = MemRepo::default();
+    let leaf = sample_leaf();
+    let api = selected_api();
+    let mut input = sample_decomp_input("submit_skeleton", Some("sk-auto"), &"c".repeat(64));
+    let ctx = DecompositionVerificationContext {
+        leaf: leaf.clone(),
+        shared_children: vec![],
+    };
+    input.commit_req.glue_helpers = "-- x".into();
+    let base_len = crate::verifier::assembly::assemble_glue_obligation(
+        &ctx,
+        &input.commit_req.children,
+        &input.commit_req.glue_proof,
+        &input.commit_req.glue_helpers,
+        None,
+    )
+    .unwrap()
+    .source
+    .len();
+    // Pad glue_helpers so the original obligation fits within 2 MiB by 16 bytes,
+    // while inlining the auto-closed child adds helpers/bindings that exceed 2 MiB.
+    let pad = 2 * 1024 * 1024 - base_len - 16;
+    input.commit_req.glue_helpers = format!("-- x{}", "x".repeat(pad));
+    let req = input.commit_req.clone();
+    {
+        let mut state = repo.0.lock().unwrap();
+        state.leaf = Some(leaf);
+    }
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input.clone()).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    {
+        let sent = api.enqueued_payloads.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].request.capability, "lean4:l1-draft");
+        assert!(sent[1].request.request_id.starts_with("pmjob-"));
+        assert_eq!(sent[1].request.bench_id, crate::verifier::LEAN4_BENCH_ID);
+    }
+    let restarted = FakeApi::new(true, Ok(formal_result(true)));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), restarted.clone());
+    let result = bridge.dispatch_mcp_decomposition(input.clone()).await;
+    assert!(matches!(result, Ok(McpDecompositionOutcome::Committed(_))));
+    let state = repo.0.lock().unwrap();
+    assert_eq!(state.committed_decomps.len(), 1);
+    let committed = &state.committed_decomps[0];
+    assert_eq!(committed.children.len(), 1);
+    assert_eq!(committed.children[0].node_id, req.children[0].node_id);
+    assert_eq!(committed.glue_proof, req.glue_proof);
+    assert_eq!(committed.glue_helpers, req.glue_helpers);
+    assert!(restarted.trusted_enqueues.lock().unwrap().is_empty());
 }

@@ -47,7 +47,8 @@ pub(super) async fn reopen_task(
         "UPDATE tasks
          SET status = CASE WHEN status IN ('MERGE_FAILED', 'MERGED', 'PREFLIGHT_PASSED', 'GOLDBACH_PROVED')
                            THEN 'ACTIVE' ELSE status END,
-             merged_source = NULL, merge_error = NULL, merge_version = merge_version + $2
+             merged_source = NULL, merged_manifest_json = NULL, merge_mode = 'single_file',
+             merge_error = NULL, merge_version = merge_version + $2
          WHERE task_id = $1",
     )
     .bind(task_id)

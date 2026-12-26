@@ -577,6 +577,7 @@ impl fmt::Debug for HostConfig {
             .field("timeout", &self.timeout)
             .field("traffic", &self.traffic)
             .field("public_live_cache", &self.public_live_cache)
+            .field("private_live_cache", &self.private_live_cache)
             .field("l1_sandbox", &self.l1_sandbox)
             .field("unsafe_host_l1", &self.unsafe_host_l1)
             .field("tier_overrides", &self.tier_overrides)
@@ -625,6 +626,7 @@ impl fmt::Debug for HostConfig {
                     .as_ref()
                     .map(|_| "[REDACTED]"),
             )
+            .field("multi_merge", &self.multi_merge)
             .finish()
     }
 }
