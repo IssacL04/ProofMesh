@@ -322,8 +322,20 @@
     },
     {
       "version": 45,
+      "name": "task-multi-file-merge",
+      "sql": "migrations/0045-task-multi-file-merge.sql",
+      "checksum": "71c95c730289186cde373f78c8b4a6d294a88b7af527b6eb8138385e82cda715"
+    },
+    {
+      "version": 46,
+      "name": "lease-reclaim-cooldown",
+      "sql": "migrations/0046-lease-reclaim-cooldown.sql",
+      "checksum": "18fd8bbcb0c3d261efd948bdcb5a497c2ad24cfe913a9b921069c5df4786ef7e"
+    },
+    {
+      "version": 47,
       "name": "model-tiers",
-      "sql": "migrations/0045-model-tiers.sql",
+      "sql": "migrations/0047-model-tiers.sql",
       "checksum": "631e6193b27da68f0b7c01d5db208755728b4823febb7f7af9211752bfbbcb83"
     }
   ]

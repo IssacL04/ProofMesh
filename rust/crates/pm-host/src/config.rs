@@ -11,7 +11,7 @@ use std::time::Duration;
 use pm_domain::{sanitize_build_commit, sanitize_deployed_at, sanitize_origin};
 use pm_router::{RouteGroup, TrafficConfig};
 use pm_service::live::tiers::TierRules;
-use pm_service::verifier::ExternalVerifierConfig;
+use pm_service::verifier::{ExternalVerifierConfig, MultiMergeConfig};
 
 pub(crate) mod observability;
 mod parsing;
@@ -33,6 +33,44 @@ pub(crate) use parsing::{
     parse_tier_rules, runtime_info, token_config,
 };
 use parsing::{resolve_capabilities, traffic_config};
+
+// Only the real staging build embeds a deployment origin. Production and
+// locally built/self-hosted Hosts retain their explicit runtime configuration.
+fn resolve_installer_metadata(
+    origin: Option<String>,
+    channel: Option<String>,
+    staging_origin: Option<&str>,
+) -> Result<(Option<String>, Option<String>), String> {
+    let origin = origin.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    let channel = channel
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty());
+    if channel
+        .as_deref()
+        .is_some_and(|v| !matches!(v, "dev" | "stable"))
+    {
+        return Err("PROOFMESH_INSTALLER_CHANNEL must be dev or stable".into());
+    }
+    let validated = origin.and_then(sanitize_origin);
+    if let Some(staging) = staging_origin.filter(|v| !v.is_empty()) {
+        let staging = sanitize_origin(staging)
+            .filter(|v| v.starts_with("https://"))
+            .ok_or("invalid compiled staging origin")?;
+        if origin.is_some() && validated.as_deref() != Some(staging.as_str()) {
+            return Err("PROOFMESH_INSTALLER_ORIGIN conflicts with the staging build origin; remove the local override".into());
+        }
+        if channel.as_deref().is_some_and(|v| v != "dev") {
+            return Err("PROOFMESH_INSTALLER_CHANNEL conflicts with the staging build channel; remove the local override".into());
+        }
+        return Ok((Some(staging), Some("dev".into())));
+    }
+    if origin.is_some() && validated.is_none() {
+        tracing::warn!(
+            "ignoring invalid PROOFMESH_INSTALLER_ORIGIN; expected http(s)://host[:port]"
+        );
+    }
+    Ok((validated, channel))
+}
 
 pub(crate) const DEFAULT_BIND_ADDR: &str = "127.0.0.1:8787";
 pub(crate) const DEFAULT_TIMEOUT_SECS: u64 = 30;
@@ -93,6 +131,8 @@ pub struct HostConfig {
     /// Optional explicit origin serving `/install.sh`, `/install.ps1` and
     /// `/client.pyz` (`PROOFMESH_INSTALLER_ORIGIN`).
     pub installer_origin: Option<String>,
+    /// Explicit installer distribution channel, if configured.
+    pub installer_channel: Option<String>,
     /// Non-sensitive build/release git commit SHA (`PROOFMESH_BUILD_COMMIT`,
     /// release file, or compile-time commit).
     pub build_commit: Option<String>,
@@ -118,12 +158,14 @@ pub struct HostConfig {
     pub reclaim_interval: Duration,
     pub background_tasks: bool,
     pub mcp_lease_ttl: Duration,
+    pub lease_reclaim_cooldown_secs: u32,
     pub dispatch_guard_ttl: Option<Duration>,
     pub max_active_leases_per_member: Option<i64>,
     pub planner_can_create_tasks: bool,
     pub external_verifier: Option<ExternalVerifierConfig>,
     pub delivery_verifiers: Vec<(String, ExternalVerifierConfig)>,
     pub verifier_quarantine_token: Option<String>,
+    pub multi_merge: Option<MultiMergeConfig>,
 }
 
 impl HostConfig {
@@ -275,21 +317,11 @@ impl HostConfig {
             Some(raw) => parse_member_tokens(&raw)?,
             None => load_python_member_tokens(&lookup)?,
         };
-        let installer_origin = match lookup("PROOFMESH_INSTALLER_ORIGIN")
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
-            Some(raw) => match sanitize_origin(&raw) {
-                Some(origin) => Some(origin),
-                None => {
-                    tracing::warn!(
-                        "ignoring invalid PROOFMESH_INSTALLER_ORIGIN; expected http(s)://host[:port]"
-                    );
-                    None
-                }
-            },
-            None => None,
-        };
+        let (installer_origin, installer_channel) = resolve_installer_metadata(
+            lookup("PROOFMESH_INSTALLER_ORIGIN"),
+            lookup("PROOFMESH_INSTALLER_CHANNEL"),
+            option_env!("PROOFMESH_BUILD_STAGING_ORIGIN"),
+        )?;
         let mut build_commit = match lookup("PROOFMESH_BUILD_COMMIT")
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
@@ -449,6 +481,13 @@ impl HostConfig {
             }
             None => DEFAULT_MCP_LEASE_TTL_SECS,
         };
+        let lease_reclaim_cooldown_secs = lookup("PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS")
+            .map(|raw| raw.trim().parse::<u32>())
+            .transpose()
+            .map_err(|_| {
+                "PROOFMESH_RUST_LEASE_RECLAIM_COOLDOWN_SECS must be a non-negative integer"
+            })?
+            .unwrap_or(300);
         let dispatch_guard_ttl = match lookup("PROOFMESH_RUST_DISPATCH_GUARD_TTL_SECS")
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty())
@@ -515,6 +554,11 @@ impl HostConfig {
         let external_verifier = verifier::parse_external_verifier(&lookup)?;
         let verifier_quarantine_token =
             verifier::parse_verifier_quarantine_token(&lookup, external_verifier.as_ref())?;
+        let multi_merge = verifier::parse_multi_merge_config(
+            &lookup,
+            external_verifier.as_ref(),
+            verifier_quarantine_token.as_deref(),
+        )?;
         let delivery_verifiers = verifier::parse_delivery_verifiers(
             &lookup,
             external_verifier.as_ref(),
@@ -575,6 +619,7 @@ impl HostConfig {
             metacognition: flag(&lookup, "PROOFMESH_RUST_METACOGNITION"),
             client_artifacts_hosted: flag(&lookup, "PROOFMESH_RUST_CLIENT_ARTIFACTS"),
             installer_origin,
+            installer_channel,
             build_commit,
             deployed_at,
             github_login,
@@ -607,12 +652,14 @@ impl HostConfig {
             reclaim_interval: Duration::from_secs(reclaim_interval_secs),
             background_tasks,
             mcp_lease_ttl: Duration::from_secs(mcp_lease_ttl_secs),
+            lease_reclaim_cooldown_secs,
             dispatch_guard_ttl,
             max_active_leases_per_member,
             planner_can_create_tasks,
             external_verifier,
             delivery_verifiers,
             verifier_quarantine_token,
+            multi_merge,
         })
     }
 }

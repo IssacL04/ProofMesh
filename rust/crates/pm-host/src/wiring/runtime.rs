@@ -24,7 +24,9 @@ async fn build_with_github(
             }
             .map_err(|error| format!("failed to connect to PostgreSQL: {error}"))?;
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
-            let repositories = PgRepositories::new(pool.clone()).with_notify_channel(channel);
+            let repositories = PgRepositories::new(pool.clone())
+                .with_notify_channel(channel)
+                .with_lease_reclaim_cooldown(config.lease_reclaim_cooldown_secs);
             verify_startup_schema_migrations(repositories.clone()).await?;
             let system = PgSystemRepository::new(pool.clone(), runtime_info(config));
             let tokens = token_config(config);
@@ -111,7 +113,12 @@ async fn build_with_github(
             )
             .with_member_overrides(member_overrides)
             .with_private_live_cache_ttl(config.private_live_cache);
-            let catalog = Arc::new(CatalogWriter::new(repositories.clone(), &read));
+            let admin_live_cache = Arc::new(AdminLiveCache::new(config.private_live_cache));
+            let catalog = Arc::new(CatalogWriter::new(
+                repositories.clone(),
+                &read,
+                admin_live_cache.clone(),
+            ));
             let tier_reload = config.tier_overrides_file.clone().map(|path| {
                 Arc::new(ModelTierReload {
                     catalog: catalog.clone(),
@@ -122,14 +129,22 @@ async fn build_with_github(
                 Arc::new(HostSettingsService::new(operator_settings.clone(), catalog));
             let read = Arc::new(read.with_settings(host_settings.clone()));
 
+            let host_telemetry = Arc::new(HostTelemetry::new(
+                router_telemetry.clone(),
+                Some(pool.clone()),
+            ));
+            let import_metrics = host_telemetry.lean_imports.clone();
             let verifier_bridge = match config.external_verifier.clone() {
                 Some(ext_cfg) => {
                     let interval = ext_cfg.reconcile_interval;
                     let client = pm_service::verifier::HttpExternalVerifier::new(ext_cfg)?;
-                    let bridge = Arc::new(pm_service::verifier::ExternalVerifierBridge::new(
-                        repositories.clone(),
-                        Arc::new(client),
-                    ));
+                    let bridge = Arc::new(
+                        pm_service::verifier::ExternalVerifierBridge::new(
+                            repositories.clone(),
+                            Arc::new(client),
+                        )
+                        .with_import_metrics(import_metrics.clone()),
+                    );
                     let wake = Arc::new(tokio::sync::Notify::new());
                     Some((bridge, interval, wake))
                 }
@@ -147,6 +162,7 @@ async fn build_with_github(
                     repositories.clone(),
                     Arc::new(client),
                 )
+                .with_import_metrics(import_metrics.clone())
                 .for_delivery_project(project.clone());
                 let wake = Arc::new(tokio::sync::Notify::new());
                 project_wakes
@@ -156,10 +172,6 @@ async fn build_with_github(
                 delivery_bridges.push((Arc::new(bridge), ext.reconcile_interval, wake));
             }
 
-            let host_telemetry = Arc::new(HostTelemetry::new(
-                router_telemetry.clone(),
-                Some(pool.clone()),
-            ));
             let background = if config.background_tasks {
                 let (shutdown_tx, shutdown_rx) = watch::channel(false);
                 let mut handles = Vec::new();
@@ -309,6 +321,7 @@ async fn build_with_github(
                     summary: AdminOverviewSummary::from_config(config),
                     operator_settings: operator_settings.clone(),
                     github: GitHubAccountService::new(repositories.clone()),
+                    admin_live_cache,
                 },
                 read.public_live_cache.clone(),
                 read.leaderboard_cache.clone(),
@@ -345,6 +358,10 @@ async fn build_with_github(
                         }
                     }));
             }
+            let multi_merge = config.multi_merge.clone().map(|cfg| {
+                pm_service::verifier::MultiMergeService::new(Arc::new(repositories.clone()), cfg)
+                    .with_import_metrics(import_metrics)
+            });
             let projects = Arc::new(projects_svc);
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
@@ -366,6 +383,7 @@ async fn build_with_github(
                 mcp: Some(mcp),
                 planner: Some(planner),
                 settings: Some(host_settings),
+                multi_merge,
                 background,
             }
         }
@@ -378,6 +396,7 @@ async fn build_with_github(
             mcp: None,
             planner: None,
             settings: None,
+            multi_merge: None,
             background: BackgroundTasks::empty(),
         },
         None => {
@@ -409,6 +428,7 @@ async fn build_with_github(
         .with_planner_service(wired.planner)
         .with_settings_service(wired.settings)
         .with_verifier_quarantine_token(config.verifier_quarantine_token.clone())
+        .with_multi_merge(wired.multi_merge)
         .with_telemetry(router_telemetry)
         .with_routes(config.routes.clone())
         .with_timeout(config.timeout)
@@ -417,6 +437,7 @@ async fn build_with_github(
             client_artifacts_hosted: config.client_artifacts_hosted,
             open_registration: config.github_login.then_some(config.open_registration),
             installer_origin,
+            installer_channel: config.installer_channel.clone(),
             build_commit: config.build_commit.clone(),
             deployed_at: config.deployed_at.clone(),
             verifier_pool_enabled: !config.delivery_verifiers.is_empty()

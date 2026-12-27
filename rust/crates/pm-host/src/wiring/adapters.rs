@@ -17,7 +17,9 @@ impl HostMetricsService {
 impl MetricsService for HostMetricsService {
     async fn render_metrics(&self, _now: f64) -> Result<String, DomainError> {
         let runtime = self.telemetry.snapshot();
-        Ok(self.metrics.render_prometheus_metrics(Some(&runtime)))
+        let mut body = self.metrics.render_prometheus_metrics(Some(&runtime));
+        self.telemetry.lean_imports.append_metrics(&mut body);
+        Ok(body)
     }
 }
 
@@ -262,6 +264,7 @@ pub(super) struct HostSettingsService {
 }
 
 pub(super) struct CatalogWriter {
+    admin_live_cache: Arc<AdminLiveCache>,
     repo: PgRepositories,
     registry: Arc<ServiceRegistry<PgRepositories, PgSystemRepository>>,
     public_live_cache: Arc<[SnapshotCache; 5]>,
@@ -276,8 +279,10 @@ impl CatalogWriter {
     pub(super) fn new(
         repo: PgRepositories,
         read: &RegistryService<PgRepositories, PgSystemRepository>,
+        admin_live_cache: Arc<AdminLiveCache>,
     ) -> Self {
         Self {
+            admin_live_cache,
             repo,
             registry: read.registry.clone(),
             public_live_cache: read.public_live_cache.clone(),
@@ -291,6 +296,7 @@ impl CatalogWriter {
 
     pub(super) async fn reload(&self, path: PathBuf) -> Result<Arc<TierSnapshot>, DomainError> {
         let _guard = self.writes.lock().await;
+        let _slot = catalog_slot_guard()?;
         let file =
             tokio::task::spawn_blocking(move || tier_file::load(&path, &TierConfig::default()))
                 .await
@@ -313,6 +319,7 @@ impl CatalogWriter {
             cache.invalidate();
         }
         self.live_coalescer.invalidate();
+        self.admin_live_cache.invalidate();
         self.leaderboard_cache.invalidate();
         self.dispatch_coalescer.invalidate();
         snapshot
@@ -374,6 +381,7 @@ impl HostSettingsService {
         let actor = actor.to_owned();
         tokio::spawn(async move {
             let _guard = writer.writes.lock().await;
+            let _slot = catalog_slot_guard()?;
             let snapshot = match &update {
                 Some(row) => writer.repo.put_model_tier(&actor, row).await,
                 None => writer.repo.delete_model_tier(&actor, &id, &version).await,
@@ -446,4 +454,68 @@ impl SettingsControlService for HostSettingsService {
     ) -> Result<AdminSetting, DomainError> {
         self.settings.set(name, expected, value).await
     }
+}
+
+// Keep the shared directory lock through database commit and local publication.
+// receive.py takes the exclusive lock before booting standby, through rollback
+// or retirement. Single-slot and development hosts have no slot configured.
+fn catalog_slot_guard() -> Result<Option<std::fs::File>, DomainError> {
+    #[cfg(target_os = "linux")]
+    if let Some(slot) = std::env::var_os("PROOFMESH_HOST_SLOT") {
+        return lock_catalog_slot(
+            std::path::Path::new("/opt/proofmesh/production"),
+            &slot.to_string_lossy(),
+        )
+        .map(Some);
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn lock_catalog_slot(base: &std::path::Path, slot: &str) -> Result<std::fs::File, DomainError> {
+    use std::os::fd::AsRawFd;
+    let paused = || {
+        DomainError::ServiceUnavailable("model catalog writes paused during host cutover".into())
+    };
+    let dir = std::fs::File::open(base).map_err(|_| paused())?;
+    // SAFETY: dir owns the descriptor for the entire call. Close releases flock.
+    if unsafe { libc::flock(dir.as_raw_fd(), libc::LOCK_SH | libc::LOCK_NB) } != 0
+        || !matches!(slot, "blue" | "green")
+        || std::fs::read_to_string(base.join("host-slot"))
+            .map_err(|_| paused())?
+            .trim()
+            != slot
+    {
+        return Err(paused());
+    }
+    Ok(dir)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn catalog_writes_drain_before_warmup_and_follow_active_slot() {
+    use std::os::fd::AsRawFd;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path();
+    let marker = base.join("host-slot");
+    std::fs::write(&marker, "blue\n").unwrap();
+    let writer = lock_catalog_slot(base, "blue").unwrap();
+    let deploy = std::fs::File::open(base).unwrap();
+    // SAFETY: deploy owns the descriptor until dropped.
+    let freeze = || unsafe { libc::flock(deploy.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    assert_ne!(freeze(), 0);
+    drop(writer);
+    assert_eq!(freeze(), 0);
+    for slot in ["blue", "green"] {
+        std::fs::write(&marker, slot).unwrap();
+        for host in ["blue", "green"] {
+            assert!(matches!(
+                lock_catalog_slot(base, host),
+                Err(DomainError::ServiceUnavailable(_))
+            ));
+        }
+    }
+    drop(deploy);
+    assert!(lock_catalog_slot(base, "blue").is_err());
+    assert!(lock_catalog_slot(base, "green").is_ok());
 }

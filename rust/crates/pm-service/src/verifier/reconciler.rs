@@ -9,7 +9,7 @@ mod merge;
 mod replan;
 
 use super::{
-    assembly::{assemble_leaf_obligation, check_projected_task_bytes},
+    assembly::assemble_leaf_obligation,
     client::{
         extract_peak_rss_mb, is_same_host_plan_size_rejection, is_valid_verifier_identifier,
         ExternalVerifierApi, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
@@ -17,6 +17,7 @@ use super::{
     is_lean_l1_capability, ExternalVerifierRuntime, McpDecompositionDispatchInput,
     McpDecompositionOutcome, McpProofDispatchInput, ReplanGlueVerifyInput, ReplanGlueVerifyOutcome,
 };
+use crate::metrics::{ImportPath, ImportProfile, LeanImportMetrics};
 use async_trait::async_trait;
 use pm_data::{DataError, ExternalVerifierRepository};
 use pm_domain::{
@@ -160,6 +161,7 @@ fn job_is_retryable_failure(job: &ExternalVerificationJobRecord) -> bool {
 pub struct ExternalVerifierBridge<R> {
     repo: R,
     api: Arc<dyn ExternalVerifierApi>,
+    import_metrics: Arc<LeanImportMetrics>,
     glue_inline_wait: Duration,
     delivery_project: Option<String>,
 }
@@ -169,9 +171,15 @@ impl<R> ExternalVerifierBridge<R> {
         Self {
             repo,
             api,
+            import_metrics: Arc::default(),
             glue_inline_wait: DEFAULT_GLUE_INLINE_WAIT,
             delivery_project: None,
         }
+    }
+
+    pub fn with_import_metrics(mut self, metrics: Arc<LeanImportMetrics>) -> Self {
+        self.import_metrics = metrics;
+        self
     }
 
     /// A project-scoped bridge has no access to MCP reservations.
@@ -795,18 +803,6 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
             &input.helpers,
             input.imports.as_deref(),
         )?;
-        let other_bytes = self
-            .repo
-            .task_other_fragment_bytes(&ctx.task_id, std::slice::from_ref(&ctx.node_id))
-            .await
-            .map_err(DataError::into_domain)?;
-        check_projected_task_bytes(
-            &ctx.task_id,
-            other_bytes,
-            ctx.statement.len(),
-            input.proof_body.len(),
-            input.helpers.len(),
-        )?;
         let job_id = random_job_id()?;
         let effective_imports: Vec<String> = assembled.effective_imports.iter().cloned().collect();
         let mut stored_payload: Value =
@@ -906,6 +902,13 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 .await;
         }
 
+        let path = if is_draft {
+            ImportPath::Draft
+        } else {
+            ImportPath::SingleNode
+        };
+        self.import_metrics
+            .record(path, ImportProfile::classify(&assembled.effective_imports));
         match self.api.enqueue_trusted_lean(&lean_payload).await {
             Ok(_) => {}
             Err(err) => {

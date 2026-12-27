@@ -663,7 +663,30 @@ def _retry_verify(check, *, attempts=10):
             time.sleep(2)
 
 
+def _boot_enabled(unit):
+    result = subprocess.run(
+        ["systemctl", "is-enabled", unit], check=False, stdout=subprocess.PIPE, text=True
+    )
+    state = result.stdout.strip()
+    if state == "enabled" and result.returncode == 0:
+        return True
+    if state == "disabled" and result.returncode == 1:
+        return False
+    raise RuntimeError(f"unexpected boot state for {unit}: {state!r} (rc={result.returncode})")
+
+
 def _activate_host_blue_green(target, old, active_slot):
+    # Drain in-flight catalog commits before standby reads PG. Both slots
+    # reject writes until public verification and any rollback have finished.
+    directory = os.open(BASE, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        fcntl.flock(directory, fcntl.LOCK_EX)
+        return _switch_host_slots(target, old, active_slot)
+    finally:
+        os.close(directory)
+
+
+def _switch_host_slots(target, old, active_slot):
     standby_slot = "green" if active_slot == "blue" else "blue"
     link = BASE / "host"
     previous = BASE / "host-previous"
@@ -678,10 +701,29 @@ def _activate_host_blue_green(target, old, active_slot):
 
     if old == target and active_link.is_symlink() and active_link.resolve(strict=True) == target:
         verify("host", target)
+        # A previous run may have died after committing the links but before
+        # aligning boot units. Repair only verified traffic, without restarting it.
+        # The initial blue configuration ships with full-line comments.
+        upstream = (_snapshot_file(upstream_file)[0] or b"").decode("utf-8")
+        directives = [s.strip() for s in upstream.splitlines() if s.strip() and not s.lstrip().startswith("#")]
+        if directives != [_upstream_snippet(active_slot).strip()]:
+            raise RuntimeError("host upstream does not match the committed slot")
+        active_enabled = _boot_enabled(active_unit)
+        standby_enabled = _boot_enabled(standby_unit)
+        if not active_enabled:
+            subprocess.run(["systemctl", "enable", active_unit], check=True)
+        if standby_enabled:
+            subprocess.run(["systemctl", "disable", standby_unit], check=True)
         return
 
-    # Phase 1: Boot and loopback-verify the standby slot without touching live traffic.
+    # Capture both phases' rollback state before changing any link or starting standby.
     saved_standby_link = _snapshot_link(standby_link)
+    saved_upstream, upstream_mode = _snapshot_file(upstream_file)
+    saved_slot, slot_mode = _snapshot_file(slot_file)
+    saved_host_link = _snapshot_link(link)
+    saved_previous_link = _snapshot_link(previous)
+
+    # Phase 1: Boot and loopback-verify the standby slot without touching live traffic.
     try:
         switch(standby_link, target)
         subprocess.run(["systemctl", "restart", standby_unit], check=True)
@@ -694,10 +736,6 @@ def _activate_host_blue_green(target, old, active_slot):
     # Phase 2: Enable the standby for reboot safety, switch Caddy upstream gracefully to
     # it, commit the slot state, and verify on PUBLIC. The active unit stays enabled until
     # the public verification has passed.
-    saved_upstream, upstream_mode = _snapshot_file(upstream_file)
-    saved_slot, slot_mode = _snapshot_file(slot_file)
-    saved_host_link = _snapshot_link(link)
-    saved_previous_link = _snapshot_link(previous)
     caddy_switch_attempted = False
     standby_enable_attempted = False
     standby_enabled = False

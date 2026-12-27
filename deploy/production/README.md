@@ -2,7 +2,9 @@
 
 Host 构建还会按同一 Verifier 锁定产出独立的[五档受信验证服务包](../verifier-lanes/README.md)。Host 归档、草稿发布、正式接收器和项目绑定各自独立。上线后可在对应发布环境设置 `PRODUCTION_VERIFY_LANES`，例如 `AXIOMS,L2`，让独立 Host 更新和联合发布都核对这些档位已上报且在线。该变量默认空，不负责切流。
 
-日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。更新 Client 时同步调整 participant-v3.yml 中固定的 Client checkout 提交，CI 会检查两处一致。Engine 取最终合并提交。Client 可以来自 dev，无须等它先进入 main。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon 与独立 Goldbach 服务沿用各自线上版本。
+日常改动先合入各仓 dev。发布 PR 将 Engine dev 合入 main。合并前在 [release.json](release.json) 固定已评审的 Client 和 Web 完整提交。正式发布的 Client、Web、Verifier pin 必须是对应仓库 main 的祖先提交。participant-v3.yml 的 DEV Client checkout 单独固定在已合入 Client dev 的提交，BOM CI 检查其可达性；实际 DEV zipapp 的 Compose 只允许将稳定镜像标签替换为本次 Engine SHA 对应的 DEV 标签，其余内容与 Host 候选 Compose 逐字节一致。正式发布准备工具不修改 DEV pin。Engine 取最终合并提交。Web 从该提交在隔离 runner 上构建静态目录。两个仓库都不需要生产 SSH 权限。独立 Daemon 与独立 Goldbach 服务沿用各自线上版本。
+
+合并发布 PR 前，按 [BOM 检查](../../.github/workflows/bom-drift.yml) 确认 Client、Web、Verifier 及各基线的固定提交都已进入各自 main 的历史。跨仓合并时保留固定 SHA。
 
 ## HTTPS 代理（Caddy）独立升级与回退
 
@@ -68,7 +70,12 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 
 ## Verifier 服务端和在线节点升级
 
-每次主站发布后，核对正式 Release 附件 `release.json` 中的 `verifier`、`image`、`digest`。Production 负责发布或复用固定镜像。**独立服务端和自动更新通道各有一个手动触发的 Action。** 若线上已经匹配，记录依据，跳过对应变更。先检查是否已有相同任务在运行或等待审批，避免重复触发。
+每次主站 `main` 发布进入发布阶段时，`Production` 会按 **`publish-verifier -> publish-host -> publish-channels -> publish-release`** 顺序自动执行（各阶段可独立重跑且隔离密钥）：
+- **`publish-verifier`（强制升级，零 SSH 密钥复制）**：先校验 `release.json`、`workbenches-v1.json`、`pm-verifier-lanes` 与 `ProofMesh-Verifier` `main` 祖先关系，再通过 GitHub Actions `workflow_dispatch` 触发 `ProofMesh-Verifier` 自身的 `deploy-production.yml`（直接复用 `ProofMesh-Verifier` `prod-deploy` 环境里已有 SSH 密钥，**无需向主仓复制任何 SSH 私钥**），等待其强制部署重启完成并通过公网 `/v1/claim=401` 与 `/v1/stats=404` 验收；缺失跨仓触发凭据（`VERIFIER_DISPATCH_TOKEN` 或授予 `RELEASE_APP_ID` 对 `ProofMesh-Verifier` 的 `Actions: write` 权限）时直接失败阻断。
+- **`publish-host` / `publish-channels` / `publish-release`**：分别负责 Host 蓝绿切流、`v3-dist` 与 Web 资产切换、零 SSH 的 GitHub Release 发布；`Raw CDN` 或 Release API 抖动时只需重跑对应失败阶段，不重复触碰 Host 与 Verifier。
+- **`sync-daemon-pins`（可选异步）**：配置 `DAEMON_SYNC_APP_ID` / `DAEMON_SYNC_APP_PRIVATE_KEY` 后自动向 `proofmesh-daemon` 开 PR 更新 `release-pins.json`（`continue-on-error: true`，不阻塞发布）。
+
+如需独立热修或回退 Verifier，以及提升用户侧 `:participant-v3` 自动更新通道，仍可按下方操作执行并留档（公网 Production Health 不覆盖这两项）。
 
 ### 1. 部署独立 Verifier Server
 
@@ -112,7 +119,7 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 以下配置独立于合并到 dev 的操作。先在隔离环境演练成功、失败和重跑。生产环境使用下文独立的 `/opt/proofmesh/production` 目录布局与 `receive.py`，勿原地套用预发部署脚本。
 
 - 在 Client dev 接入 [Client #38](https://github.com/ProofMesh-org/proofmesh-client/pull/38)，确保 Client main 不再独立写 v3-dist。创建仅安装到 proofmesh-client 的 GitHub App，授予 Contents 写权限。用分支规则约束其分发写入到 v3-dist，保护源分支。Engine 需能向已有 GHCR 包发布。
-- Engine 的 production Environment 限制 main。设置变量 RELEASE_APP_ID 和 secrets RELEASE_APP_PRIVATE_KEY、PRODUCTION_HOST、PRODUCTION_USER、PRODUCTION_SSH_KEY、PRODUCTION_SSH_KNOWN_HOSTS，非默认 SSH 端口用 PRODUCTION_PORT。首次切换保留环境审批，验收后在改用合并授权时移除二次审批。main 分支的 `ci.yml` 仍对历史锁定提交运行 `skeleton-lean` 实测，并将 `release-gate` 和 Linux、Windows 的 `verify` 作业列为必需检查。以发布 PR 实际出现的检查名配置。
+- Engine 的 production Environment 限制 main。设置变量 RELEASE_APP_ID 和 secrets RELEASE_APP_PRIVATE_KEY、PRODUCTION_HOST、PRODUCTION_USER、PRODUCTION_SSH_KEY、PRODUCTION_SSH_KNOWN_HOSTS，非默认 SSH 端口用 PRODUCTION_PORT；对于强制 Verifier 升级，**无需复制 Verifier SSH 私钥**——只需二选一配置跨仓 Actions 触发凭据：① 在 `production` 环境新增细粒度 PAT `VERIFIER_DISPATCH_TOKEN`（仅需 `ProofMesh-org/ProofMesh-Verifier` 的 `Actions: Read and write` 权限），或 ② 在组织设置中为现有 `RELEASE_APP_ID`（`proofmesh-release`）补充 `ProofMesh-Verifier` 的 `Actions: write` 与 `Contents: read` 权限。可选配置 `DAEMON_SYNC_APP_ID` 与 `DAEMON_SYNC_APP_PRIVATE_KEY` 用于自动同步 `proofmesh-daemon/release-pins.json`。首次切换保留环境审批，验收后在改用合并授权时移除二次审批。main 分支的 `ci.yml` 仍对历史锁定提交运行 `skeleton-lean` 实测，并将 `release-gate` 和 Linux、Windows 的 `verify` 作业列为必需检查。以发布 PR 实际出现的检查名配置。
 - 生产接收器使用 Linux、Python 3.11+、PG16 客户端、systemd。将 receive.py 作为 root 所有的固定文件安装到 /usr/local/libexec，使用专用 SSH 公钥的 restrict 与强制命令，sudo 仅允许执行该固定接收器并保留 SSH_ORIGINAL_COMMAND。禁止通用 shell、端口转发及任意命令参数。接收器只支持 status、host 和 assets。接收器文件升级单独评审，禁止让上传包替换它。
 - 准备 root 管理的 /opt/proofmesh/production 和 releases 子目录。为当前已验证版本准备初始目录，内含 bin/pm-host、worker、web（含同源 web/client/v3 镜像）、client、host.env 和有 engine 完整提交号、version 的 release.json。host、assets 与 web 符号链接指向对应目录。pm-host.service 的 ExecStart 指向 /opt/proofmesh/production/host/bin/pm-host，并通过可选的 host.env 注入 PROOFMESH_BUILD_COMMIT。Caddy 站点根目录指向 /opt/proofmesh/production/web，/client/v3/ 优先从 web/client/v3 读取并回退至 assets/client，Worker 制品从 host/worker 读取。旧 Python 兼容 Host（proofmesh-compat-v3.service）已退役，根路径 /install.sh 与 /install.ps1 由纯 Rust Host 重定向到 /client/v3/。
 - 配置 root 的 libpq service proofmesh-production，与运行中 Host 的数据库及 search_path 保持一致。为无登录权限的 proofmesh-smoke 建立独立目录 /etc/proofmesh-smoke（root:proofmesh-smoke，0750）。专用 Prover 验收凭据存放在该目录的 prover.token（proofmesh-smoke，0400），无需授予它访问 /etc/proofmesh 的权限。接收器仅调用 initialize 和 tools/list，不领取或提交任务。确认备份空间、备份留存和恢复演练。pg_restore --list 只能检查备份目录可读。
@@ -143,6 +150,12 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 3. 在正式站 Caddyfile 中，将原本转发给 Host 的 `reverse_proxy 127.0.0.1:8788`（`@engine`、`/auth/github/account` 与 `@client`）替换为 `import {$PROOFMESH_PRODUCTION_ROOT:/opt/proofmesh/production}/host-upstream.caddy`，校验后 `systemctl reload caddy.service`。
 4. 停止旧的 `pm-host.service`（并 `disable`），执行 `systemctl daemon-reload && systemctl enable --now pm-host@blue.service` 完成首次切换；此后所有 `main` 发布自动在 `blue` 与 `green` 间零停机交替切换，并同步维护开机自启槽位与 `host-slot` 一致。`receive.py --retention-report` 同时保护 `host-blue` 与 `host-green` 所指版本目录。
 
+### 模型目录写入暂停
+
+首次启用动态目录前安装本版 `receive.py` 和 `pm-host@.service`，执行 `systemctl daemon-reload`，确保两个槽都通过模板启动并得到 `PROOFMESH_HOST_SLOT=%i`。服务用户需要读取生产目录和 `host-slot`。两槽共享同一台 Linux 主机、同一生产目录 inode 和同一 PG 库。单槽不设置该变量。已有目录写入能力但尚未启用该保护的旧进程须先停写并排空，再进行首次升级。
+
+接收器在启动备槽前对生产目录取排他 flock，等待在途目录写入和发布完成，直到公网验证、旧槽退役或回滚结束才解锁。备槽在锁内从 PG 加载最新快照。此时 PUT、DELETE 和文件 reload 返回 503，读取继续，切换完成后请刷新目录和版本再重试。只有 `host-slot` 指向的进程可写。不要绕过接收器手动切槽。异常中断后先核对上游、活动槽和开机单元，重启待接管槽重新加载目录并核对管理概览的 tier_reload.digest 后再恢复流量。
+
 ## 切换后保留上一版的懒加载资源
 
 正式站点使用 Caddy 直读静态目录。首次启用及既有站点升级时，将 [web-assets.caddy](web-assets.caddy) 作为独立评审、由管理员维护的配置片段安装到 Caddyfile 同目录。在站点已有的 `route` 内、所有 SPA 的 `try_files` 或首页重写之前加入 `import web-assets.caddy`，保留原有 Host、安装器和 Worker 路由。若原先在站点顶层使用 `try_files`，将它和首页的 `file_server` 一并移入该 `route` 末尾的兜底 `handle`。合并代码或上传发布包不会更新 Caddy 配置。
@@ -164,7 +177,7 @@ sudo deploy/production/upgrade-caddy.sh --rollback \
 
 只读 MCP 握手子进程单次最多等待 30 秒。首次超时后，接收器等待 2 秒并在剩余时间内重试一次。两次握手及退避共用 60 秒预算。再次超时或剩余时间不足时，接收器中止验收，切换中的 Host 按下述流程回退。
 
-若 Host 已在运行目标提交，重跑发布时只读取公开镜像清单，无需重新下载 Lean 和 Mathlib 层。接收器会逐字节对比同名发布目录中的文件，包括记录镜像摘要和 Client 提交的 `release.json`。内容一致才继续，跳过备份和 Host 重启。切换网页前仍需验收 GitHub 登录入口、MCP、集群和公开下载。
+若 Host 已在运行目标提交，重跑发布时只读取公开镜像清单，无需重新下载 Lean 和 Mathlib 层。接收器会逐字节对比同名发布目录中的文件，包括记录镜像摘要和 Client 提交的 `release.json`。内容一致才继续，跳过备份和 Host 重启。双槽重试在本机、公网和上游文件均核对通过后检查开机自启，先启用当前槽的自启，再关闭另一槽的自启。遇到异常的 unit 状态或上游配置时停止并交由管理员核对。切换网页前仍需验收 GitHub 登录入口、MCP、集群和公开下载。
 
 - Host 和 assets 各自在验收通过后才更新对应的 previous 链接。Host 验收失败时恢复旧 host 链接并重启，保留原 host-previous。安装包尚未开放。发布开始前要求新 Host 保持旧 Client 可用。
 - Client 公开下载失败时保持新 Host 和原站点。切换网页前先让 web-previous 指向原站点，供旧页面继续读取资源。站点切换或比对失败时恢复 assets、web 及各自的 previous 链接，首次切换前没有的链接也会移除。此时部分用户可能已下载新版 Client，禁止自动退回不兼容的 Host。检查 host-previous、assets-previous、web-previous 和 GitHub 分发分支，按实际兼容性向前修复。

@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -16,6 +17,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "deploy/production"))
 import plan
 if sys.platform != "win32":
+    import fcntl
     import receive
 sys.path.pop(0)
 
@@ -86,14 +88,18 @@ def test_production_contract():
     assert workflow["permissions"] == {"contents": "read"}
     jobs = workflow["jobs"]
     assert jobs["plan"]["outputs"]["verifier"] == "${{ steps.plan.outputs.verifier }}"
-    assert jobs["publish"]["environment"] == "production"
-    assert "github.event_name == 'push'" in jobs["publish"]["if"]
-    assert "release-gate" in jobs["publish"]["needs"]
+    for pub_job in ("publish-verifier", "publish-host", "publish-channels", "publish-release"):
+        assert jobs[pub_job]["environment"] == "production"
+        assert "github.event_name == 'push'" in jobs[pub_job]["if"]
+    assert "release-gate" in jobs["publish-verifier"]["needs"]
+    assert {"release-gate", "publish-verifier"}.issubset(set(jobs["publish-host"]["needs"]))
+    assert "publish-host" in jobs["publish-channels"]["needs"]
+    assert "publish-channels" in jobs["publish-release"]["needs"]
     assert set(jobs["release-gate"]["needs"]) == {"core", "rust", "integration", "web"}
     assert set(jobs["integration"]["needs"]) == {"plan", "host", "client"}
     assert jobs["plan"]["outputs"]["image_digest"] == "${{ steps.image.outputs.image_digest }}"
     integration = next(s for s in jobs["integration"]["steps"] if "NEW_IMAGE" in s.get("env", {}))
-    for env in (integration["env"], jobs["publish"]["env"]):
+    for env in (integration["env"], jobs["publish-host"]["env"]):
         assert env["NEW_IMAGE"] == "${{ needs.plan.outputs.new_image }}"
         assert env["IMAGE_DIGEST"] == "${{ needs.plan.outputs.image_digest }}"
     assert 'IMAGE="${IMAGE%:*}@$IMAGE_DIGEST"' in integration["run"]
@@ -323,6 +329,17 @@ def test_plan_check_bom_rejects_drift(tmp_path):
         dst.write_bytes((ROOT / rel).read_bytes())
 
     assert plan.check_bom(tmp_path)["verifier"] == plan.plan(tmp_path)["verifier"]
+    # DEV Client pin remains independent of the stable release pin.
+    pv3_path = tmp_path / ".github/workflows/participant-v3.yml"
+    orig_pv3 = pv3_path.read_text(encoding="utf-8")
+    dev_pin = plan.dev_client_pin(tmp_path)
+    pv3_path.write_text(orig_pv3.replace(dev_pin, "a" * 40), encoding="utf-8")
+    assert plan.dev_client_pin(tmp_path) == "a" * 40
+    assert plan.plan(tmp_path)["client"] == plan.plan(ROOT)["client"]
+    pv3_path.write_text(orig_pv3.replace(dev_pin, "dev"), encoding="utf-8")
+    with pytest.raises(ValueError, match="pin DEV Client"):
+        plan.check_bom(tmp_path)
+    pv3_path.write_text(orig_pv3, encoding="utf-8")
 
     # 1. Verifier commit mismatch between release.json and workbenches-v1.json.
     wb_path = tmp_path / "tests/cross_repo/workbenches-v1.json"
@@ -406,8 +423,9 @@ def test_delivery_release_uses_a_separate_kit_and_explicit_smoke():
     assert 'release-stage/worker/pm-worker' in package and 'independent-verifier/target/' in package
     assert "pm-verifier-server" in package
     assert not (ROOT / ".github/workflows/deploy-production-host.yml").exists()
-    publish = job("production", "publish")
-    assert publish["steps"][-1]["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
+    publish = job("production", "publish-host")
+    host_step = next(s for s in publish["steps"] if "EXPECTED_VERIFY_LANES" in s.get("env", {}))
+    assert host_step["env"]["EXPECTED_VERIFY_LANES"] == "${{ vars.PRODUCTION_VERIFY_LANES }}"
     commands = (ROOT / "deploy/production/publish.sh").read_text(encoding="utf-8")
     before, after = commands.split('| remote host "$previous" "$GITHUB_SHA"')
     assert '--validate-only' in before and 'cmp - "$stage/worker/pm-worker"' in before
@@ -1443,6 +1461,15 @@ fi
     return base_dir, result
 
 
+def _assert_staging_receipts(directory, result, mode):
+    digest = hashlib.sha256((directory / "proofmesh-host-deploy.sh").read_bytes()).hexdigest()
+    receipts = [line for line in result.stdout.decode().splitlines() if line.startswith("STAGING_")]
+    expected = [f"STAGING_RECEIVER sha256={digest} release=abcdef123456"]
+    if mode is not None:
+        expected.append(f"STAGING_MIGRATION mode={mode}")
+    assert receipts == expected
+
+
 @linux
 def test_staging_deploy_accepts_pm_worker_binary(tmp_path):
     payload = b"#!/bin/sh\nprintf 'pm-worker 3.0.0\\n'\n"
@@ -1452,6 +1479,7 @@ def test_staging_deploy_accepts_pm_worker_binary(tmp_path):
         worker_files={"pm-worker": payload, "pm-worker.sha256": digest},
     )
     assert result.returncode == 0, result.stderr.decode()
+    _assert_staging_receipts(tmp_path, result, "check-only")
     assert b"DEPLOY_OK sha=abcdef123456" in result.stdout
     installed = (base_dir / "worker" / "current" / "pm-worker").resolve(strict=True)
     assert installed.read_bytes() == payload
@@ -1472,6 +1500,10 @@ def test_staging_migration_window_backs_up_before_ddl_and_verifies_before_restar
         migration_marker="abcdef123456",
     )
     assert result.returncode == 0, result.stderr.decode()
+    _assert_staging_receipts(tmp_path, result, "approved")
+    assert result.stdout.index(b"Verified pre-migration archive catalog") < result.stdout.index(
+        b"STAGING_MIGRATION mode=approved"
+    ) < result.stdout.index(b"DEPLOY_OK")
     events = (base / "deploy-events.log").read_text().splitlines()
     assert events[0] == "systemctl:is-active --quiet pm-host.service"
     dump = next(i for i, event in enumerate(events) if event.startswith("pg_dump:"))
@@ -1497,6 +1529,7 @@ def test_staging_migration_window_rejects_wrong_sha_before_commands(tmp_path):
         migration_marker="abcdef123456-other",
     )
     assert result.returncode != 0
+    _assert_staging_receipts(tmp_path, result, None)
     events = (base / "deploy-events.log").read_text()
     assert not events.strip()
     assert (base / ".host-migration-window").read_text() == "abcdef123456-other"
@@ -1508,17 +1541,21 @@ def test_staging_migration_window_failures_preserve_rollback_boundary(tmp_path):
     worker_files = {"pm-worker": payload, "pm-worker.sha256": f"{hashlib.sha256(payload).hexdigest()}  pm-worker\n".encode()}
     base, result = _run_staging_deploy_archive(tmp_path / "online-check", worker_files=worker_files, command_failure="check")
     assert result.returncode != 0
+    _assert_staging_receipts(tmp_path / "online-check", result, "check-only")
     events = (base / "deploy-events.log").read_text()
-    assert "--check-migrations" in events and "systemctl:stop" not in events and "--migrate" not in events
+    assert "--check-migrations" in events and "systemctl:" not in events and "--migrate" not in events
+    assert "pg_dump:" not in events and b"DEPLOY_OK" not in result.stdout
     base, result = _run_staging_deploy_archive(
         tmp_path / "pending", worker_files=worker_files, command_failure="pending"
     )
     assert result.returncode != 0 and "recovery pending" in result.stderr.decode()
+    _assert_staging_receipts(tmp_path / "pending", result, None)
     assert not (base / "deploy-events.log").read_text()
     for stage in ("stop", "dump", "restore-list"):
         base, result = _run_staging_deploy_archive(tmp_path / stage, worker_files=worker_files,
                                                    migration_marker="abcdef123456", command_failure=stage)
         assert result.returncode != 0
+        _assert_staging_receipts(tmp_path / stage, result, None)
         events = (base / "deploy-events.log").read_text()
         assert "--migrate" not in events and "systemctl:restart" not in events
         assert not list((base / "backups").glob("*.partial"))
@@ -1529,6 +1566,8 @@ def test_staging_migration_window_failures_preserve_rollback_boundary(tmp_path):
         base, result = _run_staging_deploy_archive(tmp_path / stage, worker_files=worker_files,
                                                    migration_marker="abcdef123456", command_failure=stage)
         assert result.returncode != 0
+        _assert_staging_receipts(tmp_path / stage, result, "approved")
+        assert b"DEPLOY_OK" not in result.stdout
         events = (base / "deploy-events.log").read_text()
         assert "systemctl:stop" in events
         assert events.splitlines().count("systemctl:restart pm-host.service") == int(stage in ("restart", "health"))
@@ -1935,6 +1974,12 @@ def test_staging_deploy_workflows_contract():
     assert "scripts/staging_smoke.sh" in smoke_step["run"]
     assert "EXPECTED_SHA" in smoke_step["env"]
     assert smoke_step["env"]["STAGING_SMOKE_RETRIES"] == "4"
+    assert smoke_step["env"]["STAGING_HEALTH_BASE"] == "${{ vars.PROOFMESH_STAGING_ORIGIN }}"
+    assert smoke_step["env"]["EXPECTED_INSTALLER_CHANNEL"] == "dev"
+    guard = next(
+        step for step in deploy_job["steps"] if step.get("name") == "Validate staging origin"
+    )
+    assert deploy_job["steps"].index(guard) < deploy_job["steps"].index(ssh_step)
 
 
 @linux
@@ -1957,6 +2002,8 @@ def test_staging_scripts_bash_syntax_and_dry_run(tmp_path):
             "--sha",
             sha,
             "--dry-run",
+            "--base-url",
+            "https://staging.example.invalid",
         ],
         capture_output=True,
         text=True,
@@ -1977,6 +2024,7 @@ def test_staging_smoke_script_matrix():
         "projects": [{"project_id": "demo"}],
         "admin_overview": (401, "application/json", '{"error":"bearer token required"}'),
         "bootstrap_commit": expected_sha,
+        "installer_channel": "dev",
         "openapi": (404, "text/plain", "not found"),
         "mcp_www_auth": "Bearer",
     }
@@ -2019,6 +2067,8 @@ def test_staging_smoke_script_matrix():
                     json.dumps({
                         "capabilities": ["runtime", "admin-control"],
                         "commit": state["bootstrap_commit"],
+                        "installer_origin": state["installer_origin"],
+                        "installer_channel": state["installer_channel"],
                     }),
                 )
             elif self.path == "/api/cluster/live?public=1":
@@ -2068,6 +2118,7 @@ def test_staging_smoke_script_matrix():
 
     with HTTPServer(("127.0.0.1", 0), StagingMock) as server:
         origin = f"http://127.0.0.1:{server.server_port}"
+        state["installer_origin"] = origin
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         try:
@@ -2078,6 +2129,7 @@ def test_staging_smoke_script_matrix():
                     "no_proxy": "127.0.0.1,localhost",
                     "STAGING_HEALTH_BASE": origin,
                     "EXPECTED_SHA": expected_sha,
+                    "EXPECTED_INSTALLER_CHANNEL": "dev",
                     "STAGING_SMOKE_RETRIES": "1",
                     "STAGING_SMOKE_RETRY_DELAY": "0",
                     **extra_env,
@@ -2093,6 +2145,13 @@ def test_staging_smoke_script_matrix():
             ok = run_smoke()
             assert ok.returncode == 0, ok.stdout + ok.stderr
             assert "::warning::" not in ok.stdout
+
+            state["installer_channel"] = "stable"
+            assert run_smoke().returncode != 0
+            state["installer_channel"] = "dev"
+            state["installer_origin"] = "https://wrong.example.invalid"
+            assert run_smoke().returncode != 0
+            state["installer_origin"] = origin
 
             # Empty public projects emits warning by default, fails when required.
             state["projects"] = []
@@ -2372,13 +2431,29 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     def run(cmd, check=False, **_kw):
         assert cmd[0] == "systemctl"
         events.append((cmd[1], cmd[2]))
+        if cmd[1] == "is-enabled":
+            if cmd[2] in enabled_units:
+                return subprocess.CompletedProcess(cmd, 0, stdout="enabled\n")
+            return subprocess.CompletedProcess(cmd, 1, stdout="disabled\n")
         if cmd[1] == "enable":
             enabled_units.add(cmd[2])
         elif cmd[1] == "disable":
             enabled_units.discard(cmd[2])
         return subprocess.CompletedProcess(cmd, 0)
 
+    def check_catalog_lock(*, frozen):
+        fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            if frozen:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            else:
+                fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        finally:
+            os.close(fd)
+
     def verify_slot(target, slot):
+        check_catalog_lock(frozen=True)
         events.append(("verify_slot", slot, target.name))
         assert (tmp_path / f"host-{slot}").resolve() == target
         active = (tmp_path / receive.HOST_SLOT_FILE).read_text().strip()
@@ -2387,12 +2462,14 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
             assert receive.HOST_SLOTS[slot] not in (tmp_path / receive.HOST_UPSTREAM_FILE).read_text()
 
     def verify_public(target):
+        check_catalog_lock(frozen=True)
         active = (tmp_path / receive.HOST_SLOT_FILE).read_text().strip()
         events.append(("verify_public", active, target.name))
         assert (tmp_path / "host").resolve() == target
         assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet(active)
 
     def assert_reboot_matches_committed_slot(expected_slot, expected_dir):
+        check_catalog_lock(frozen=False)
         assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == f"{expected_slot}\n"
         assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet(expected_slot)
         assert enabled_units == {f"pm-host@{expected_slot}.service"}
@@ -2423,11 +2500,26 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     # Same-release retry verifies in place without restarting or reloading Caddy.
     events.clear()
     receive.activate("host", dirs["new"], expected_current=dirs["new"].name)
-    assert events == [
+    retry_checks = [
         ("verify_slot", "green", dirs["new"].name),
         ("verify_public", "green", dirs["new"].name),
+        ("is-enabled", "pm-host@green.service"),
+        ("is-enabled", "pm-host@blue.service"),
     ]
+    assert events == retry_checks
     assert_reboot_matches_committed_slot("green", dirs["new"])
+
+    # Interruption after the links moved but before enable, or before disable.
+    for green_enabled in (False, True):
+        enabled_units.add("pm-host@blue.service")
+        if not green_enabled:
+            enabled_units.discard("pm-host@green.service")
+        events.clear()
+        receive.activate("host", dirs["new"], expected_current=dirs["new"].name)
+        repair = [] if green_enabled else [("enable", "pm-host@green.service")]
+        assert events == retry_checks + repair + [("disable", "pm-host@blue.service")]
+        assert_reboot_matches_committed_slot("green", dirs["new"])
+        assert (tmp_path / "host-previous").resolve() == dirs["old"]
 
     # Second cutover: green (new) -> blue (next). Reboot starts blue matching 127.0.0.1:8788.
     events.clear()
@@ -2446,6 +2538,104 @@ def test_blue_green_host_cutover_alternates_slots_and_boot_units_zero_downtime(t
     assert_reboot_matches_committed_slot("blue", dirs["next"])
     assert (tmp_path / "host").resolve() == dirs["next"]
     assert (tmp_path / "host-previous").resolve() == dirs["new"]
+
+
+@linux
+def test_blue_green_retry_refuses_uncertain_boot_or_upstream(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    seed = Path(receive.__file__).with_name(receive.HOST_UPSTREAM_FILE)
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_bytes(seed.read_bytes())
+    commands = []
+
+    def run(cmd, **_kwargs):
+        commands.append(cmd)
+        return subprocess.CompletedProcess(cmd, 1, stdout="masked\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="unexpected boot state"):
+        receive.activate("host", dirs["old"], expected_current=dirs["old"].name)
+    assert commands == [["systemctl", "is-enabled", "pm-host@blue.service"]]
+    commands.clear()
+    (tmp_path / receive.HOST_UPSTREAM_FILE).write_text(receive._upstream_snippet("green"))
+    with pytest.raises(RuntimeError, match=r"host-upstream\.caddy does not match"):
+        receive.activate("host", dirs["old"], expected_current=dirs["old"].name)
+    assert not commands
+
+
+@linux
+@pytest.mark.parametrize(
+    "invalid, error", [("host-previous", FileExistsError), ("host-upstream.caddy", RuntimeError)]
+)
+def test_blue_green_snapshot_failure_leaves_standby_untouched(tmp_path, monkeypatch, invalid, error):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    (tmp_path / "host-green").symlink_to(dirs["history"])
+    path = tmp_path / invalid
+    if invalid == "host-previous":
+        path.unlink()
+        path.write_text("not a link")
+    else:
+        config = tmp_path / "upstream.caddy"
+        path.rename(config)
+        path.symlink_to(config)
+    links = _activation_links(tmp_path)
+    events = []
+
+    def run(cmd, **_kw):
+        events.append(tuple(cmd[1:]))
+        return subprocess.CompletedProcess(cmd, 0)
+
+    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(receive, "verify_host_slot", lambda _, slot: events.append(("loopback", slot)))
+    monkeypatch.setattr(receive, "verify_host_public", lambda _: pytest.fail("unexpected public check"))
+    with pytest.raises(error, match=invalid):
+        receive.activate("host", dirs["new"], expected_current=dirs["old"].name)
+
+    assert events == []
+    assert _activation_links(tmp_path) == links
+    assert (tmp_path / receive.HOST_SLOT_FILE).read_text() == "blue\n"
+    assert (tmp_path / receive.HOST_UPSTREAM_FILE).read_text() == receive._upstream_snippet("blue")
+
+
+@linux
+def test_blue_green_retry_checks_standby_before_enabling_active(tmp_path, monkeypatch):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    monkeypatch.setattr(receive, "verify", lambda *_: None)
+    commands = []
+
+    def run(cmd, **_kwargs):
+        commands.append(cmd)
+        state = "disabled" if cmd[2] == "pm-host@blue.service" else "masked"
+        return subprocess.CompletedProcess(cmd, 1, stdout=state + "\n")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(RuntimeError, match="unexpected boot state"):
+        receive.activate("host", dirs["old"], expected_current=dirs["old"].name)
+    assert commands == [
+        ["systemctl", "is-enabled", "pm-host@blue.service"],
+        ["systemctl", "is-enabled", "pm-host@green.service"],
+    ]
+
+
+@linux
+@pytest.mark.parametrize(
+    "change, error", [("wrong-slot", "host upstream does not match"), ("symlink", "got symlink")]
+)
+def test_blue_green_retry_rechecks_upstream_after_verification(tmp_path, monkeypatch, change, error):
+    dirs = _setup_blue_green(tmp_path, monkeypatch)
+    upstream = tmp_path / receive.HOST_UPSTREAM_FILE
+
+    def verify(*_):
+        if change == "symlink":
+            config = upstream.rename(tmp_path / "upstream.caddy")
+            upstream.symlink_to(config)
+        else:
+            upstream.write_text(receive._upstream_snippet("green"), encoding="utf-8")
+
+    monkeypatch.setattr(receive, "verify", verify)
+    monkeypatch.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("unexpected systemctl"))
+    with pytest.raises(RuntimeError, match=error):
+        receive.activate("host", dirs["old"], expected_current=dirs["old"].name)
 
 
 @linux
@@ -3291,3 +3481,147 @@ exec /usr/bin/mv "$@"
     assert restart_log.read_text() == "restart\n"
     assert "Automatic rollback completed" not in result.stdout + result.stderr
     assert "v2.11.9" in subprocess.check_output([str(caddy_bin), "version"], text=True)
+
+
+def test_build_host_and_verifier_kit_include_pm_lake_merge():
+    build_wf = yaml.load(
+        (ROOT / ".github/workflows/build-host.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    build_step = next(
+        s["run"]
+        for s in build_wf["jobs"]["build"]["steps"]
+        if "Build static Host" in str(s.get("name", ""))
+    )
+    assert "--bin pm-lake-merge" in build_step
+    assert "release/pm-lake-merge" in build_step
+
+    pkg_sh = (ROOT / "deploy/verifier-lanes/package.sh").read_text(encoding="utf-8")
+    assert "pm-lake-merge" in pkg_sh
+    assert '"$kit/bin/pm-lake-merge" --help' in pkg_sh
+
+
+def test_lake_merge_dockerfile_shares_pinned_lean_mathlib_base():
+    verifier_df = (ROOT / "deploy/verifier/Dockerfile").read_text(encoding="utf-8")
+    lake_df = (ROOT / "deploy/lake-merge/Dockerfile").read_text(encoding="utf-8")
+
+    verifier_from = re.findall(r"^FROM\s+(\S+)", verifier_df, re.M)
+    lake_from = re.findall(r"^FROM\s+(\S+)", lake_df, re.M)
+    assert len(verifier_from) == 1 and len(lake_from) == 1
+    assert lake_from[0] == verifier_from[0]
+    assert "@sha256:" in lake_from[0]
+    assert not re.search(r"^RUN\s+", lake_df, re.M)
+    assert "USER verifier" in lake_df
+    assert 'ENTRYPOINT ["/usr/local/bin/pm-lake-merge-entrypoint"]' in lake_df
+
+
+def test_lake_merge_compose_is_hardened_and_secret_free():
+    raw = (ROOT / "deploy/lake-merge/compose.yml").read_text(encoding="utf-8")
+    compose = yaml.load(raw, Loader=yaml.BaseLoader)
+    svc = compose["services"]["lake-merge"]
+    assert svc["read_only"] == "true"
+    assert svc["init"] == "true"
+    assert svc["cap_drop"] == ["ALL"]
+    assert "no-new-privileges:true" in svc["security_opt"]
+    assert "ghcr.io/proofmesh-org/proofmesh-lake-merge" in svc["image"]
+    env = svc["environment"]
+    for req in ("PM_MULTI_MERGE_HOST_URL", "PM_MULTI_MERGE_TOKEN", "PM_MULTI_MERGE_RECEIPT_KEY"):
+        assert req in env and ":?" in env[req]
+    example = (ROOT / "deploy/lake-merge/.env.example").read_text(encoding="utf-8")
+    assert "\nPM_MULTI_MERGE_TOKEN=\n" in example
+    assert "\nPM_MULTI_MERGE_RECEIPT_KEY=\n" in example
+
+
+def test_lake_merge_workflow_contract():
+    wf = yaml.load(
+        (ROOT / ".github/workflows/lake-merge-image.yml").read_text(encoding="utf-8"),
+        Loader=yaml.BaseLoader,
+    )
+    assert wf["permissions"] == {"contents": "read"}
+    jobs = wf["jobs"]
+    assert set(jobs) == {"build", "publish"}
+    assert "permissions" not in jobs["build"]
+    assert jobs["publish"]["permissions"] == {"contents": "read", "packages": "write"}
+    arches = {item["arch"] for item in jobs["build"]["strategy"]["matrix"]["include"]}
+    assert arches == {"amd64", "arm64"}
+    pub_cond = str(jobs["publish"]["if"])
+    assert "ProofMesh-org/ProofMesh" in pub_cond
+
+
+@linux
+def test_lake_merge_shell_scripts_syntax_and_entrypoint(tmp_path: Path):
+    entrypoint = ROOT / "deploy/lake-merge/entrypoint.sh"
+    up_sh = ROOT / "deploy/lake-merge/up.sh"
+    subprocess.run(["sh", "-n", str(entrypoint)], check=True)
+    subprocess.run(["bash", "-n", str(up_sh)], check=True)
+
+    stub_dir = tmp_path / "opt/proofmesh"
+    stub_dir.mkdir(parents=True)
+    patched = tmp_path / "entrypoint.sh"
+    stub_bin = stub_dir / "pm-lake-merge"
+    stub_bin.write_text("#!/bin/sh\nprintf '%s\\n' \"$@\"\n", encoding="utf-8")
+    stub_bin.chmod(0o755)
+    lean_path_file = stub_dir / "lake-merge-lean-path"
+    lean_path_file.write_text("/opt/mathlib:/opt/lean/lib/lean\n", encoding="utf-8")
+
+    script_text = (
+        entrypoint.read_text(encoding="utf-8")
+        .replace("/opt/proofmesh/pm-lake-merge", str(stub_bin))
+        .replace("/opt/proofmesh/lake-merge-lean-path", str(lean_path_file))
+    )
+    patched.write_text(script_text, encoding="utf-8")
+    patched.chmod(0o755)
+
+    res = subprocess.run([str(patched), "--help"], capture_output=True, text=True, check=True)
+    assert res.stdout.strip() == "--help"
+
+    env = {
+        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+        "PM_MULTI_MERGE_HOST_URL": "http://127.0.0.1:18788",
+        "PM_MULTI_MERGE_TOKEN": "a" * 64,
+        "PM_MULTI_MERGE_RECEIPT_KEY": "b" * 64,
+        "PM_MULTI_MERGE_JOBS": "2",
+        "PM_MULTI_MERGE_WORKER_ID": "test-worker",
+        "PM_MULTI_MERGE_TOOLCHAIN": "leanprover/lean4:v4.36.0",
+        "PM_MULTI_MERGE_BASELINE_MANIFEST_SHA256": "0" * 64,
+    }
+    res = subprocess.run(
+        [str(patched), "run-once", "--jobs", "4"],
+        env=env,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    argv = res.stdout.splitlines()
+    assert argv[0] == "run-once"
+    assert "--host-url" in argv and "http://127.0.0.1:18788" in argv
+    assert "--lean-path" in argv and "/opt/mathlib:/opt/lean/lib/lean" in argv
+    assert "--sandbox" in argv and "direct-unsafe" in argv
+    assert "--poll-secs" not in argv
+    assert argv[-2:] == ["--jobs", "4"]
+
+    if shutil.which("bash"):
+        help_res = subprocess.run(
+            ["bash", str(up_sh), "--help"], capture_output=True, text=True, check=True
+        )
+        assert "Usage: up.sh" in help_res.stdout
+
+
+@linux
+@pytest.mark.parametrize(("origin", "valid"), [
+    ("", False), ("http://staging.example.invalid", False),
+    ("https://staging.example.invalid/path", False),
+    ("https://staging.example.invalid/", False),
+    ("https://staging.example.invalid:0", False),
+    ("https://staging.example.invalid:65536", False),
+    ("https://staging.example.invalid", True),
+    ("https://staging.example.invalid:8443", True),
+])
+def test_staging_origin_validation(origin, valid):
+    result = subprocess.run(
+        ["bash", str(ROOT / "scripts/validate_staging_origin.sh")],
+        env={**os.environ, "PROOFMESH_STAGING_ORIGIN": origin},
+        capture_output=True,
+        text=True,
+    )
+    assert (result.returncode == 0) == valid

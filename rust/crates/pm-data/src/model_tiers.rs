@@ -43,8 +43,8 @@ impl PgRepositories {
     ) -> Result<TierSnapshot, DataError> {
         let mut tx = self.pool.pool().begin().await?;
         if !lock_directory(&mut tx).await? {
-            import_rules(&mut tx, global, members, false).await?;
-            import_rules(&mut tx, file_global, file_members, true).await?;
+            import_rules(&mut tx, global, members, false, &HashSet::new()).await?;
+            import_rules(&mut tx, file_global, file_members, true, &HashSet::new()).await?;
             sqlx::query(
                 "UPDATE pm_model_import SET imported_at = clock_timestamp() WHERE singleton",
             )
@@ -62,10 +62,16 @@ impl PgRepositories {
     ) -> Result<TierSnapshot, DataError> {
         let mut tx = self.pool.pool().begin().await?;
         lock_directory(&mut tx).await?;
-        sqlx::query("DELETE FROM pm_model_rules WHERE from_file")
-            .execute(&mut *tx)
-            .await?;
-        import_rules(&mut tx, global, members, true).await?;
+        // A retained member key may outlive the global name that originally
+        // made its effort-like suffix canonical. Never extend it to other owners.
+        let previous = sqlx::query_as::<_, (String, String)>(
+            "DELETE FROM pm_model_rules WHERE from_file RETURNING member_id, pattern",
+        )
+        .fetch_all(&mut *tx)
+        .await?
+        .into_iter()
+        .collect();
+        import_rules(&mut tx, global, members, true, &previous).await?;
         commit_snapshot(tx).await
     }
 
@@ -218,6 +224,7 @@ async fn import_rules(
     global: &[(String, String)],
     members: &BTreeMap<String, Rules>,
     from_file: bool,
+    previous: &HashSet<(String, String)>,
 ) -> Result<(), DataError> {
     // Legacy parsing resolved aliases before duplicate checks. Only names
     // already present in the seed could keep a trailing effort suffix.
@@ -243,6 +250,7 @@ async fn import_rules(
                     key.rsplit_once('-'),
                     Some((_, "low" | "medium" | "high" | "xhigh" | "max"))
                 )
+                && (member.is_empty() || !previous.contains(&(member.to_owned(), key.clone())))
             {
                 return Err(DataError::Conflict(format!(
                     "noncanonical model override {key}"

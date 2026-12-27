@@ -89,7 +89,7 @@ ProofMesh 沿用 2026-12-03 Host 实测时的派单配置，`minimax-m4` 默认�
 - **U 是硬边界**：`gpt-6-astra-pro`、`deepseek-v4.1-flash-free` 虽然名字命中模型族前缀，但三榜没有任何结果，显式走 U（只有 Host override 能给它们指定档位）；`gemini-3.1-pro` 的 FM 为 59.649%，落在 C 档 60% 下限之下，因此归 U；`deepseek-v4-flash`（MathArena 24.2）、`gpt-5.4-mini`（51.2）、`o3`（33.3）同理。
 - **推理档位**：`deepseek-v4-pro-max`、`qwen3.8-max-high`、`gpt-6.2-astra-xhigh` 这类名字会先归一化（去 provider 前缀、去 `-low/-medium/-high/-xhigh/-max` 后缀）再匹配，所以 `deepseek-v4-pro-max` 就是 `deepseek-v4-pro`（C 档），不会因为写了 max 而虚高。
 - **2026-12-24 补入 4 个新模型**：`claude-opus-5-6`（S，AA HLE-Diamond 75.9% ≥ 70）、`claude-sonnet-5-6`（A，AA 65.7% 落在 60–70 区间，未过 S 线）、`deepseek-v4.1-flash-1214`（B，MathArena 50.70% 压线过 50，FM ~67 与 AA 43.7 在 C 区间）、`kimi-k3.2-flash`（C，AA 39.3% 落在 30–45 区间）。两条 Claude 的 `.6` 写法会归一化为 `-5-6`，`-max` 等 effort 后缀先剥离再匹配。
-- **运行时目录**由 PostgreSQL 提供。迁移 0045 保留评测目录、路由默认、待评估模型、4 个历史拼写与保留名。评测表只记录发布时的依据。当前生效分级请用下方接口试查。
+- **运行时目录**由 PostgreSQL 提供。删除全局项后，原文件中已登记的成员精确键仍可重载、改档。文件撤销该键后，若名称带推理后缀且目录中不存在，则不能重新登记。迁移 0047 保留评测目录、路由默认、待评估模型、4 个历史拼写与保留名。评测表只记录发布时的依据。当前生效分级请用下方接口试查。
 
 ## 复现查询
 

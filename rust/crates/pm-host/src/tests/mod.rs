@@ -1,7 +1,9 @@
 mod admin_node_pg;
+mod count_counterexample_pg;
 mod github_account_pg;
 mod live_singleflight;
 mod model_tiers_pg;
+mod multi_merge_pg;
 mod presence_pg;
 mod tier_reload_pg;
 mod verifiers_admin_pg;
@@ -90,6 +92,7 @@ fn unwired_config() -> HostConfig {
         metacognition: false,
         client_artifacts_hosted: false,
         installer_origin: None,
+        installer_channel: None,
         build_commit: None,
         deployed_at: None,
         github_login: false,
@@ -108,6 +111,7 @@ fn unwired_config() -> HostConfig {
         reclaim_interval: Duration::from_secs(5),
         background_tasks: false,
         mcp_lease_ttl: Duration::from_secs(1800),
+        lease_reclaim_cooldown_secs: 300,
         dispatch_guard_ttl: Some(Duration::from_secs(
             pm_domain::projects::DEFAULT_DISPATCH_GUARD_TTL_SECS,
         )),
@@ -116,6 +120,7 @@ fn unwired_config() -> HostConfig {
         external_verifier: None,
         delivery_verifiers: Vec::new(),
         verifier_quarantine_token: None,
+        multi_merge: None,
     }
 }
 

@@ -37,8 +37,16 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
     .unwrap();
 
     let members = format!("Ops:{ADMIN}:admin;Ada:{ADA}:prover;Ada:{ADA_PLANNER}:planner");
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiers.json");
+    let rules = r#"{"members":{"Ada":{"qwen4-max":"S"}}}"#;
+    std::fs::write(&path, rules).unwrap();
     let config = HostConfig::from_lookup(lookup(&[
         ("PROOFMESH_DATABASE_URL", &dsn),
+        (
+            "PROOFMESH_RUST_MODEL_TIER_OVERRIDES_FILE",
+            path.to_str().unwrap(),
+        ),
         ("PROOFMESH_RUST_PG_SCHEMA", &schema),
         ("PROOFMESH_RUST_ROUTES", "live,tiers,mcp,admin-control"),
         ("PROOFMESH_RUST_BACKGROUND_TASKS", "false"),
@@ -270,6 +278,25 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
         "{fresh}"
     );
 
+    let reload = || client.post(format!("{catalog}/reload")).bearer_auth(ADMIN);
+    assert_eq!(status(reload()).await, StatusCode::OK);
+    std::fs::write(
+        &path,
+        r#"{"members":{"Ada":{"qwen4-max":"A","extra":"B"}}}"#,
+    )
+    .unwrap();
+    assert_eq!(status(reload()).await, StatusCode::OK);
+    assert_eq!(body(read(suffix)).await["classification"]["tier"], "A");
+    for invalid in [
+        r#"{"members":{"Bob":{"qwen4-max":"S"}}}"#,
+        r#"{"members":{"Ada":{"unknown-max":"S"}}}"#,
+    ] {
+        std::fs::write(&path, invalid).unwrap();
+        assert_eq!(status(reload()).await, StatusCode::CONFLICT);
+        assert_eq!(body(read(suffix)).await["classification"]["tier"], "A");
+    }
+    std::fs::write(&path, rules).unwrap();
+    assert_eq!(status(reload()).await, StatusCode::OK);
     let restarted = spawn(build_host_router(&config).await.unwrap()).await;
     let lookup = || {
         client

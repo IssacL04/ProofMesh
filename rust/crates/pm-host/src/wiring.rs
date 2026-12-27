@@ -143,7 +143,9 @@ mod admin;
 mod live_cache;
 mod read;
 pub use adapters::*;
-pub(crate) use admin::{AdminOverviewDeps, AdminOverviewSummary};
+#[cfg(test)]
+pub(crate) use admin::AdminLiveKey;
+pub(crate) use admin::{AdminLiveCache, AdminOverviewDeps, AdminOverviewSummary};
 pub(crate) use live_cache::{
     live_sections_index, DispatchCoalesceKey, InFlightCoalescer, InFlightLiveCoalescer,
     LeaderboardCache, LiveCoalesceKey, MemberOverrideIndex, PrivateScope, SnapshotCache,
@@ -665,6 +667,7 @@ where
             }
             self.leaderboard_cache.invalidate();
             self.live_coalescer.invalidate();
+            self.overview.admin_live_cache.invalidate();
         }
         Ok(result)
     }
@@ -767,6 +770,7 @@ struct WiredServices {
     mcp: Option<Arc<dyn McpControlService>>,
     planner: Option<Arc<dyn PlannerControlService>>,
     settings: Option<Arc<dyn SettingsControlService>>,
+    multi_merge: Option<pm_service::verifier::MultiMergeService>,
     background: BackgroundTasks,
 }
 
