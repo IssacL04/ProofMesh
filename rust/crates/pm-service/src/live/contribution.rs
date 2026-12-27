@@ -16,7 +16,7 @@ const SCORING_FORMULA: &str = concat!(
     "share_pct = round(total_score / sum_all_total_scores * 100, 1) (0 if no points)"
 );
 
-/// Same unrounded contribution weights for gateway snapshots and the live board.
+/// Gateway settlement always uses the original contributors, without live rollups.
 pub fn settlement_weights(
     nodes: &[pm_domain::ContributionNode],
 ) -> Result<BTreeMap<&str, u64>, DomainError> {
@@ -24,7 +24,7 @@ pub fn settlement_weights(
         .iter()
         .map(|node| (node.node_id.as_str(), node))
         .collect();
-    Ok(proof_impact(nodes, &by_id)?
+    Ok(proof_impact(nodes, &by_id, canonical_member)?
         .into_iter()
         .filter(|(_, score)| *score > 0.)
         .map(|(member, score)| (member, ((score * 1_000_000.).round() as u64).max(1)))
@@ -171,10 +171,24 @@ fn research_kind(kind: &str) -> bool {
 
 pub(super) fn aggregate(
     input: &ContributionInputs,
+    rollups: &BTreeMap<String, String>,
     online: &BTreeSet<String>,
     tiers: &[(String, String)],
     boards: Boards,
 ) -> Result<Report, DomainError> {
+    // Session keys are already canonical. Resolve agents before comparing
+    // ancestor credits or checkpoint handoffs, never by adding finished rows.
+    let report_key = |key| rollups.get(key).map_or(key, String::as_str);
+    let report_author = |agent| {
+        let key = canonical_member(agent);
+        // SQL approves the exact prefix only. Keep malformed historical
+        // whitespace variants under their original leaderboard key.
+        if !rollups.is_empty() && agent.split(':').next() == Some(key) {
+            report_key(key)
+        } else {
+            key
+        }
+    };
     let mut groups = Groups::default();
     let nodes = input
         .nodes
@@ -182,7 +196,7 @@ pub(super) fn aggregate(
         .map(|n| (n.node_id.as_str(), n))
         .collect();
     let impact = if boards == Boards::Full {
-        proof_impact(&input.nodes, &nodes)?
+        proof_impact(&input.nodes, &nodes, report_author)?
     } else {
         BTreeMap::new()
     };
@@ -200,8 +214,7 @@ pub(super) fn aggregate(
             .as_deref()
             .filter(|s| !s.is_empty())
             .unwrap_or("unknown");
-        let (person, model, harness) =
-            groups.record(canonical_member(author), &n.model_id, harness);
+        let (person, model, harness) = groups.record(report_author(author), &n.model_id, harness);
         person.lines += n.proof_lines.unwrap_or_else(|| {
             pm_domain::count_proof_lines(proof.unwrap_or_default())
                 + pm_domain::count_proof_lines(helpers)
@@ -219,7 +232,8 @@ pub(super) fn aggregate(
             return Err(DomainError::Internal("token total out of range".into()));
         }
         for b in &rollup.buckets {
-            let (person, model, harness) = groups.record(&b.member_key, &b.model_id, &b.harness);
+            let (person, model, harness) =
+                groups.record(report_key(&b.member_key), &b.model_id, &b.harness);
             for group in [&mut person.counts, model, harness] {
                 group.sessions += b.sessions;
                 group.active_seconds += b.active_seconds;
@@ -234,18 +248,18 @@ pub(super) fn aggregate(
             let Some(n) = nodes.get(r.node_id.as_str()) else {
                 continue;
             };
+            let member = report_key(&r.member_key);
             if r.node_version == n.version
                 && matches!(n.status.as_str(), "VERIFIED" | "DECOMPOSED")
                 && n.contributor
                     .as_deref()
-                    .is_some_and(|c| canonical_member(c) != r.member_key)
+                    .is_some_and(|c| report_author(c) != member)
             {
-                groups
-                    .members
-                    .entry(r.member_key.as_str())
-                    .or_default()
-                    .handoffs
-                    .insert((r.task_id.as_str(), r.node_id.as_str(), r.node_version));
+                groups.members.entry(member).or_default().handoffs.insert((
+                    r.task_id.as_str(),
+                    r.node_id.as_str(),
+                    r.node_version,
+                ));
             }
         }
         for r in &rollup.failed_false_refs {
@@ -255,7 +269,7 @@ pub(super) fn aggregate(
             if n.status != "PRUNED" && n.version > r.node_version {
                 groups
                     .members
-                    .entry(r.member_key.as_str())
+                    .entry(report_key(&r.member_key))
                     .or_default()
                     .triggers
                     .insert((r.task_id.as_str(), r.node_id.as_str(), r.node_version));
@@ -266,7 +280,8 @@ pub(super) fn aggregate(
             let Some(n) = nodes.get(s.node_id.as_str()) else {
                 continue;
             };
-            let (person, model, harness) = groups.record(&s.member_key, &s.model_id, &s.harness);
+            let member = report_key(&s.member_key);
+            let (person, model, harness) = groups.record(member, &s.model_id, &s.harness);
             for group in [&mut person.counts, model, harness] {
                 group.sessions += 1;
                 group.active_seconds += s.active_seconds;
@@ -282,7 +297,7 @@ pub(super) fn aggregate(
                 && matches!(n.status.as_str(), "VERIFIED" | "DECOMPOSED")
                 && n.contributor
                     .as_deref()
-                    .is_some_and(|c| canonical_member(c) != s.member_key)
+                    .is_some_and(|c| report_author(c) != member)
             {
                 person.handoffs.insert(version);
             }
@@ -293,7 +308,7 @@ pub(super) fn aggregate(
     }
     for e in input.events.iter().filter(|e| research_kind(&e.kind)) {
         let (person, model, harness) = groups.record(
-            canonical_member(&e.operator),
+            report_author(&e.operator),
             e.model_id
                 .as_deref()
                 .filter(|s| !s.is_empty())
@@ -432,6 +447,7 @@ mod tests {
     fn report(inputs: &ContributionInputs) -> Report {
         aggregate(
             inputs,
+            &BTreeMap::new(),
             &BTreeSet::from(["A".to_owned()]),
             &[("model".into(), "S".into())],
             Boards::Full,
@@ -445,7 +461,7 @@ mod tests {
             ..Default::default()
         };
         let online = BTreeSet::from(["PrivateHandle".to_owned()]);
-        let view = |boards| aggregate(&raw, &online, &[], boards).unwrap();
+        let view = |boards| aggregate(&raw, &BTreeMap::new(), &online, &[], boards).unwrap();
         let full = view(Boards::Full);
         let public = view(Boards::Public);
         assert_eq!(full.leaderboards["members"][0]["member"], "PrivateHandle");
@@ -457,6 +473,126 @@ mod tests {
         assert_eq!(public.tokens, full.tokens);
         assert_eq!(public.outcomes, full.outcomes);
         assert!(view(Boards::Omit).leaderboards.is_null());
+    }
+
+    #[test]
+    fn rollups_recompute_impact_and_session_counts_without_changing_settlement() {
+        let session = ContributionSession {
+            node_id: "leaf".into(),
+            member_key: "Ada".into(),
+            node_version: 2,
+            saved_checkpoint: true,
+            active_seconds: 30.,
+            reported_total_tokens: 10,
+            ..Default::default()
+        };
+        let earlier = ContributionSession {
+            node_version: 1,
+            outcome: "FAILED_FALSE".into(),
+            ..session.clone()
+        };
+        let raw = ContributionInputs {
+            nodes: vec![
+                node("root", None, "Ada:planner", "DECOMPOSED", "root"),
+                node("leaf", Some("root"), "gh-1:slot", "VERIFIED", "P"),
+            ],
+            sessions: vec![
+                session,
+                ContributionSession {
+                    member_key: "gh-1".into(),
+                    ..earlier.clone()
+                },
+                earlier,
+            ],
+            events: vec![ContributionEvent {
+                operator: "gh-1:research".into(),
+                kind: "candidate".into(),
+                tokens_used: 5,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let weights = BTreeMap::from([("Ada", 2_800_000), ("gh-1", 14_000_000)]);
+        assert_eq!(settlement_weights(&raw.nodes).unwrap(), weights);
+        let baseline = report(&raw);
+        assert_eq!(baseline.outcomes["assisted_handoffs"], 1);
+        assert_eq!(baseline.outcomes["useful_replan_triggers"], 2);
+        let rollups = BTreeMap::from([("Ada".into(), "gh-1".into())]);
+        let online = BTreeSet::from(["Ada".to_owned()]);
+        let view = |boards| aggregate(&raw, &rollups, &online, &[], boards).unwrap();
+        let full = view(Boards::Full);
+        let rows = full.leaderboards["members"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["member"], "gh-1");
+        assert_eq!(row["online"], false);
+        assert_eq!(row["total_score"], 14.7);
+        assert_eq!(row["share_pct"], 100.);
+        assert_eq!(row["assisted_handoffs"], 0);
+        assert_eq!(row["useful_replan_triggers"], 1);
+        assert_eq!(row["sessions"], 3);
+        assert_eq!(row["active_seconds"], 90.);
+        assert_eq!(row["research_events"], 1);
+        assert_eq!(row["self_reported_tokens"], 35);
+        assert_eq!(full.tokens, baseline.tokens);
+        for boards in [Boards::Public, Boards::Omit] {
+            let limited = view(boards);
+            assert_eq!(limited.outcomes, full.outcomes);
+            assert_eq!(limited.tokens, full.tokens);
+            assert!(!limited.leaderboards.to_string().contains("gh-1"));
+            assert!(!limited.leaderboards.to_string().contains("Ada"));
+        }
+        assert_eq!(settlement_weights(&raw.nodes).unwrap(), weights);
+        assert_eq!(report(&raw).leaderboards, baseline.leaderboards);
+    }
+
+    #[test]
+    fn rollups_discount_splits_across_two_legacy_members_of_one_github_account() {
+        let raw = ContributionInputs {
+            nodes: vec![
+                node("r", None, "Ada:plan", "DECOMPOSED", "root"),
+                node("a", Some("r"), "Bo:slot", "VERIFIED", "P"),
+                node("b", Some("r"), "gh-1:slot", "VERIFIED", "Q"),
+            ],
+            ..Default::default()
+        };
+        let weights =
+            BTreeMap::from([("Ada", 5_600_000), ("Bo", 14_000_000), ("gh-1", 14_000_000)]);
+        assert_eq!(settlement_weights(&raw.nodes).unwrap(), weights);
+        let rollups = BTreeMap::from([("Ada".into(), "gh-1".into()), ("Bo".into(), "gh-1".into())]);
+        let full = aggregate(&raw, &rollups, &BTreeSet::new(), &[], Boards::Full).unwrap();
+        let rows = full.leaderboards["members"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["member"], "gh-1");
+        assert_eq!(rows[0]["verified_leaves"], 2);
+        assert_eq!(rows[0]["accepted_decompositions"], 1);
+        assert_eq!(rows[0]["total_score"], 29.4);
+        assert_eq!(settlement_weights(&raw.nodes).unwrap(), weights);
+    }
+
+    #[test]
+    fn rollups_match_exact_member_keys_after_removing_agent_suffixes() {
+        let raw = ContributionInputs {
+            nodes: vec![
+                node("r", None, "Ada:plan", "DECOMPOSED", "root"),
+                node("s", Some("r"), "gh-1:slot", "VERIFIED", "P"),
+                node("a", None, "ADA:slot", "VERIFIED", "Q"),
+                node("b", None, "Ada2:slot", "VERIFIED", "R"),
+                node("c", None, " Ada:slot", "VERIFIED", "U"),
+            ],
+            ..Default::default()
+        };
+        let rollups = BTreeMap::from([("Ada".into(), "gh-1".into())]);
+        let online = BTreeSet::from(["gh-1".to_owned()]);
+        let full = aggregate(&raw, &rollups, &online, &[], Boards::Full).unwrap();
+        let rows = full.leaderboards["members"].as_array().unwrap();
+        assert_eq!(rows.len(), 4);
+        assert_eq!(rows[0]["member"], "gh-1");
+        assert_eq!(rows[0]["total_score"], 14.7);
+        assert_eq!(rows[0]["online"], true);
+        assert_eq!(rows[1]["member"], "ADA");
+        assert_eq!(rows[2]["member"], "Ada");
+        assert_eq!(rows[3]["member"], "Ada2");
     }
 
     #[test]
@@ -845,12 +981,21 @@ mod tests {
         };
         let online = BTreeSet::from(["Bo".to_owned()]);
         let tiers = vec![("model".into(), "S".into())];
-        for boards in [Boards::Full, Boards::Public, Boards::Omit] {
-            let a = aggregate(&raw, &online, &tiers, boards).unwrap();
-            let b = aggregate(&compact, &online, &tiers, boards).unwrap();
-            assert_eq!(a.outcomes, b.outcomes);
-            assert_eq!(a.tokens, b.tokens);
-            assert_eq!(a.leaderboards, b.leaderboards);
+        for aliases in [
+            BTreeMap::new(),
+            BTreeMap::from([("Bo".into(), "Ada".into())]),
+        ] {
+            for boards in [Boards::Full, Boards::Public, Boards::Omit] {
+                let a = aggregate(&raw, &aliases, &online, &tiers, boards).unwrap();
+                let b = aggregate(&compact, &aliases, &online, &tiers, boards).unwrap();
+                assert_eq!(a.outcomes, b.outcomes);
+                assert_eq!(a.tokens, b.tokens);
+                assert_eq!(a.leaderboards, b.leaderboards);
+                if !aliases.is_empty() {
+                    assert_eq!(b.outcomes["assisted_handoffs"], 0);
+                    assert_eq!(b.outcomes["useful_replan_triggers"], 1);
+                }
+            }
         }
     }
 }

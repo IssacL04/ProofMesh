@@ -95,6 +95,7 @@ pub(crate) async fn leaderboard_with_context<R: ClusterRepository>(
         let online_keys = online_member_keys_for_presence(&presence, &raw, now);
         let report = aggregate(
             &raw.contributions,
+            &raw.contribution_rollups.by_member,
             &online_keys,
             &tier_snapshot.config.tier_overrides,
             Boards::Full,
@@ -203,9 +204,12 @@ mod tests {
             _online_window_seconds: f64,
         ) -> Result<ClusterLiveRaw, DataError> {
             let mut raw = ClusterLiveRaw::default();
+            raw.contribution_rollups
+                .by_member
+                .insert("legacy-ada".into(), "Ada".into());
             raw.contributions.nodes.push(ContributionNode {
                 node_id: "leaf-1".into(),
-                contributor: Some("Ada".into()),
+                contributor: Some("legacy-ada:slot".into()),
                 model_id: format!("model-{}", self.secret),
                 harness: Some(format!("harness-pmt_{}", "a".repeat(43))),
                 difficulty: "hard".into(),
@@ -295,6 +299,8 @@ mod tests {
         assert!(!rendered.contains(secret));
         assert!(!rendered.contains("pmt_"));
         assert!(rendered.contains("[redacted]"));
+        assert!(!rendered.contains("legacy-ada"));
+        assert_eq!(via_ctx["members"][0]["member"], "Ada");
         assert_eq!(via_ctx["members"][0]["online"], json!(true));
     }
 }
