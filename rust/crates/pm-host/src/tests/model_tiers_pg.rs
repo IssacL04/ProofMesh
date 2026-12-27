@@ -63,7 +63,7 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
         ),
         (
             "PROOFMESH_RUST_MEMBER_TIER_OVERRIDES",
-            "Ada:model-tier-probe=B|qwen4-max=S",
+            "Ada:model-tier-probe=B|qwen4-max=S|chatgpt-dot=B",
         ),
     ]))
     .unwrap();
@@ -123,6 +123,38 @@ async fn model_tiers_pg_admin_contract_persistence_and_authorization() {
             .unwrap()
             .to_owned()
     };
+    // Dot is a routing policy, not a benchmark. Exercise the actual PG seed
+    // and ensure neither member overrides nor admin edits leak across readers.
+    let dot = "/api/models/tiers?model_id=chatgpt-dot";
+    let public_dot = || client.get(format!("{base}{dot}"));
+    let default = body(public_dot()).await;
+    assert_eq!(default["classification"]["tier"], "S");
+    assert_eq!(default["classification"]["matched_by"], "routing_default");
+    assert_eq!(default["classification"]["benchmark_sources"], json!([]));
+    for generic in ["ChatGPT", "other", "chatgpt-dot-preview"] {
+        let query = format!("/api/models/tiers?model_id={generic}");
+        assert_eq!(
+            body(read(&query)).await["classification"]["tier"],
+            "U",
+            "{generic}"
+        );
+    }
+    assert_eq!(body(read(dot)).await["classification"]["tier"], "B");
+    body(
+        client
+            .put(format!(
+                "{catalog}/chatgpt-dot?version={}",
+                version("chatgpt-dot")
+            ))
+            .bearer_auth(ADMIN)
+            .json(&json!({"tier":"A","aliases":[]})),
+    )
+    .await;
+    let edited = body(public_dot()).await;
+    assert_eq!(edited["classification"]["tier"], "A");
+    assert_eq!(edited["classification"]["matched_by"], "override");
+    assert_eq!(edited["classification"]["benchmark_sources"], json!([]));
+    assert_eq!(body(read(dot)).await["classification"]["tier"], "B");
     body(
         client
             .put(format!(

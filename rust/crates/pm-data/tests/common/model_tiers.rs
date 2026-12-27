@@ -26,7 +26,7 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
         vec![rule("k3.1-pro", "S"), rule("private-model", "C")],
     )]);
     let first = repo.init_model_tiers(&global, &members).await.unwrap();
-    assert_eq!(first.models.len(), 60);
+    assert_eq!(first.models.len(), 61);
     assert_eq!(
         first.models.iter().map(|m| m.aliases.len()).sum::<usize>(),
         7
@@ -42,6 +42,7 @@ pub async fn check(pool: &PgPoolHandle, bundle: &SchemaMigrationBundle) {
         ("deepseek-v4.1-flash-1214", "B", "catalog"),
         ("kimi-k3.2-flash", "C", "catalog"),
         ("gemini-4-neon", "A", "override"),
+        ("chatgpt-dot", "S", "routing_default"),
         ("minimax-m4", "B", "routing_override"),
         ("minimax-m3", "U", "routing_default"),
         ("grok-4-6", "C", "pattern"),

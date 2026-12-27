@@ -66,6 +66,7 @@ INSERT INTO pm_model_names(name, tier, source) VALUES
     ('kimi-k3', 'C', 'catalog'),
     ('kimi-k3.2-flash', 'C', 'catalog'),
     ('hy4', 'C', 'catalog'),
+    ('chatgpt-dot', 'S', 'routing_default'),
     ('minimax-m4', 'A', 'routing_default'),
     ('minimax-m3.1-flash', 'U', 'routing_default'),
     ('minimax-m3', 'U', 'routing_default'),

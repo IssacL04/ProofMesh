@@ -336,7 +336,7 @@
       "version": 47,
       "name": "model-tiers",
       "sql": "migrations/0047-model-tiers.sql",
-      "checksum": "631e6193b27da68f0b7c01d5db208755728b4823febb7f7af9211752bfbbcb83"
+      "checksum": "644cfa674bfe2775e52f85bfde48fbcafe711cc5d60447eefee006fbcf5a39f9"
     }
   ]
 }
