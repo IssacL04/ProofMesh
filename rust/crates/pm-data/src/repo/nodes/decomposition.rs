@@ -5,14 +5,14 @@
 //! - Locks the task before reading its live graph, both before queueing glue
 //!   and when committing a completed verification under READ COMMITTED.
 //! - Enforces `hole_dependencies` subset validation against parent `depends_on` and
-//!   full retained-child lease governance (`GOLDBACH_STANDBY`, `GLOBAL_SCHEDULE`,
+//!   retained-child lease governance (task dispatch, dependencies, global schedule,
 //!   `prover_instances` draining/concurrency, `max_active_leases_per_member`, and
 //!   `KEEP_TIER_CHANGED`).
 
 mod graph;
 
 use super::{
-    capped_expiry, check_receipt_replay, current_schedule_policy, decode_claimed_lease,
+    capped_expiry, check_receipt_replay, claim, current_schedule_policy, decode_claimed_lease,
     decode_json_vec, insert_receipt_with_kept, schedule_permits_task, ReceiptKey, CAS_CLAIM_NODE,
     CLOSE_SESSION_ON_TERMINAL, INSERT_CONTRIBUTION_SESSION,
 };
@@ -44,8 +44,12 @@ pub(super) async fn commit_decomposition(
     repo: &PgRepositories,
     req: &CommitDecompositionRequest,
 ) -> Result<CommitDecompositionOutcome, DataError> {
+    let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
-    let outcome = execute_commit_decomposition_in_tx(repo, req, &mut tx).await?;
+    let outcome = execute_commit_decomposition_in_tx(repo, req, &mut tx, || {
+        req.now + started.elapsed().as_secs_f64()
+    })
+    .await?;
     tx.commit().await?;
     Ok(outcome)
 }
@@ -53,12 +57,14 @@ pub(super) async fn commit_decomposition(
 /// Executes the parent -> child decomposition commit inside the caller's open
 /// PostgreSQL transaction (or savepoint) without committing the outer
 /// transaction.
-/// Global lock order: callers locking `external_verification_jobs` must do so
-/// before acquiring member quota -> `nodes` (asc) -> `tasks` here.
+/// Global lock order: `github_members -> member_quota -> prover_instances -> nodes (asc) -> tasks -> external_verification_jobs`.
+/// Callers settling `external_verification_jobs` must update it AFTER acquiring
+/// member quota -> instance -> `nodes` (asc) -> `tasks` here (via savepoint-fenced settlement).
 pub(crate) async fn execute_commit_decomposition_in_tx(
     repo: &PgRepositories,
     req: &CommitDecompositionRequest,
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    settlement_time: impl FnOnce() -> f64,
 ) -> Result<CommitDecompositionOutcome, DataError> {
     let mut request = req.clone();
     for child in &mut request.children {
@@ -76,9 +82,17 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     let removed = req.keep_child_id.is_some()
         && crate::repo::account::member_removed(tx, &req.member_key).await?;
 
-    if req.keep_child_id.is_some() && req.max_active_leases_per_member.is_some() {
-        super::member_quota::lock_member(tx, &req.member_key).await?;
-    }
+    let instance_enabled = if req.keep_child_id.is_some() {
+        super::member_quota::lock_claim_gates(
+            tx,
+            &req.member_key,
+            &req.agent_id,
+            req.max_active_leases_per_member,
+        )
+        .await?
+    } else {
+        None
+    };
 
     // 1. Acquire ALL involved node row locks in strictly ascending `node_id` order.
     let mut lock_set = BTreeSet::new();
@@ -147,6 +161,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         }
     }
 
+    let now = settlement_time();
     if removed {
         return Err(DataError::Conflict("member removed".into()));
     }
@@ -154,7 +169,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     // 3. Enforce strict parent lease CAS & pending counterexample guard.
     if parent.status != "LEASED"
         || parent.claimed_by.as_deref() != Some(req.agent_id.as_str())
-        || !parent.lease_expires_at.is_some_and(|exp| exp > req.now)
+        || !parent.lease_expires_at.is_some_and(|exp| exp > now)
         || req.lease_epoch.is_some_and(|e| e != parent.lease_epoch)
         || req.expected_version.is_some_and(|v| v != parent.version)
     {
@@ -249,7 +264,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
         .count();
     let single_new_obligation =
         has_single_unresolved_new_child(seen_children.len(), unresolved_shared_count, 0);
-    let mut child_effective_tiers: BTreeMap<String, Option<String>> = BTreeMap::new();
+    let mut kept_child = None;
     let mut child_outcomes = Vec::with_capacity(req.children.len());
     for child in &req.children {
         let (child_difficulty, child_min_tier, child_preferred_tier) = effective_child_routing(
@@ -286,7 +301,9 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 child.node_id
             )));
         }
-        child_effective_tiers.insert(child.node_id.clone(), child_min_tier);
+        if req.keep_child_id.as_ref() == Some(&child.node_id) {
+            kept_child = Some((child, child_min_tier));
+        }
         child_outcomes.push(DecomposedChildOutcome {
             node_id: child.node_id.clone(),
             hole_name: child.hole_name.clone(),
@@ -320,12 +337,23 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             "concurrent parent mutation during commit_decomposition".into(),
         ));
     }
+    sqlx::query(
+        "UPDATE replan_proposals
+         SET status = 'SUPERSEDED',
+             review_note = CASE WHEN review_note = '' THEN 'target node was decomposed' ELSE review_note END,
+             reviewed_at = $2
+         WHERE target_node_id = $1 AND status = 'PENDING'",
+    )
+    .bind(&req.parent_node_id)
+    .bind(now)
+    .execute(&mut **tx)
+    .await?;
 
     let total_tokens =
         super::effective_total_tokens(req.input_tokens, req.output_tokens, req.total_tokens);
     sqlx::query(CLOSE_SESSION_ON_TERMINAL)
         .bind("DECOMPOSED")
-        .bind(req.now)
+        .bind(now)
         .bind(req.input_tokens.max(0))
         .bind(req.output_tokens.max(0))
         .bind(total_tokens)
@@ -340,34 +368,36 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
     let mut keep_status = None;
     let mut keep_reason = None;
     if let Some(ref keep_id) = req.keep_child_id {
-        if !seen_children.contains(keep_id) {
+        let Some((child, min_tier)) = kept_child else {
             return Err(DataError::Conflict(format!(
                 "keep_child_id {keep_id} is not among created children"
             )));
-        }
-        let policy = current_schedule_policy(tx, req.now).await?;
-        let task_status: String = sqlx::query_scalar("SELECT status FROM tasks WHERE task_id = $1")
-            .bind(&parent.task_id)
-            .fetch_one(&mut **tx)
-            .await?;
-        // Soft blockers that respect `keep_fallback` (`rollback` vs `open`),
-        // matching `proofmesh/service.py:4584-4608`.
-        let mut soft_blocker: Option<&'static str> = if task_status == "GOLDBACH_STANDBY" {
+        };
+        let policy = current_schedule_policy(tx, now).await?;
+        // The task and existing dependencies are locked. Check after all inserts
+        // so a newly created sibling counts as an OPEN dependency too.
+        let (task_status, dispatch_enabled): (String, i32) =
+            sqlx::query_as("SELECT status, dispatch_enabled FROM tasks WHERE task_id = $1")
+                .bind(&parent.task_id)
+                .fetch_one(&mut **tx)
+                .await?;
+        let soft_blocker = if task_status == "GOLDBACH_STANDBY" {
             Some("GOLDBACH_STANDBY")
         } else if !schedule_permits_task(&policy, &parent.task_id) {
             Some("GLOBAL_SCHEDULE")
+        } else if !claim::task_permits_claim(&task_status, dispatch_enabled, false) {
+            Some("TASK_DISPATCH_DISABLED")
+        } else if !claim::dependencies_ready(tx, &child.depends_on).await? {
+            Some("DEPENDENCIES_NOT_READY")
+        } else if !req.allowed_tiers.is_empty()
+            && min_tier
+                .as_ref()
+                .is_some_and(|tier| !req.allowed_tiers.contains(tier))
+        {
+            Some("KEEP_TIER_CHANGED")
         } else {
             None
         };
-
-        // Check model tier eligibility against kept child's effective `min_tier`.
-        if soft_blocker.is_none() && !req.allowed_tiers.is_empty() {
-            if let Some(Some(req_tier)) = child_effective_tiers.get(keep_id) {
-                if !req.allowed_tiers.iter().any(|t| t == req_tier) {
-                    soft_blocker = Some("KEEP_TIER_CHANGED");
-                }
-            }
-        }
 
         if let Some(reason) = soft_blocker {
             if req.keep_fallback == "rollback" {
@@ -383,40 +413,17 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             keep_status = Some("OPEN".into());
             keep_reason = Some(reason.into());
         } else {
-            // Hard lease governance checks aligned with `_lease_node` (`proofmesh/instances.py`
-            // and `proofmesh/service.py:3456-3469`): roll back atomically on violation.
-            let inst_enabled: Option<i32> =
-                sqlx::query_scalar("SELECT enabled FROM prover_instances WHERE agent_id = $1")
-                    .bind(&req.agent_id)
-                    .fetch_optional(&mut **tx)
-                    .await?;
-            if let Some(enabled) = inst_enabled {
-                if enabled == 0 {
-                    return Err(DataError::Conflict(
-                        "INSTANCE_STOPPING: Prover instance is stopping".into(),
-                    ));
-                }
-                let busy: bool = sqlx::query_scalar(INSTANCE_HAS_ACTIVE_LEASE)
-                    .bind(&req.agent_id)
-                    .bind(req.now)
-                    .fetch_one(&mut **tx)
-                    .await?;
-                if busy {
-                    return Err(DataError::Conflict(
-                        "INSTANCE_BUSY: Prover instance already has a task".into(),
-                    ));
-                }
-            }
-
+            // The instance is still locked. The parent no longer occupies a slot.
+            super::member_quota::check_locked_instance(tx, &req.agent_id, instance_enabled, now)
+                .await?;
             if let Some(limit) = req.max_active_leases_per_member {
-                super::member_quota::check_locked_limit(tx, &req.member_key, limit, req.now)
-                    .await?;
+                super::member_quota::check_locked_limit(tx, &req.member_key, limit, now).await?;
             }
 
-            let raw_expiry = req.now + req.lease_ttl_seconds.max(1.0);
+            let raw_expiry = now + req.lease_ttl_seconds.max(1.0);
             let lease_expires_at = capped_expiry(&policy, &parent.task_id, raw_expiry);
-            let (initial_expiry, init_deadline) = super::claim::initial_claim_expiries(
-                req.now,
+            let (initial_expiry, init_deadline) = claim::initial_claim_expiries(
+                now,
                 lease_expires_at,
                 req.initial_activity_ttl_seconds,
                 false,
@@ -432,6 +439,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(keep_id)
                 .bind(1_i32)
                 .bind(0_i32)
+                .bind(&req.member_key)
                 .fetch_optional(&mut **tx)
                 .await?;
             let Some(claimed_row) = claimed_row else {
@@ -449,17 +457,36 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
                 .bind(&parent.model_family)
                 .bind(&parent.harness)
                 .bind(&parent.harness_version)
-                .bind(req.now)
+                .bind(now)
                 .execute(&mut **tx)
                 .await?;
             kept_claim = Some(lease);
         }
     }
 
-    let mut touched_nodes: Vec<String> = Vec::with_capacity(child_outcomes.len() + 1);
-    touched_nodes.push(req.parent_node_id.clone());
-    touched_nodes.extend(child_outcomes.iter().map(|c| c.node_id.clone()));
-    crate::summary_changes::touch_node_summary_changes(tx, &touched_nodes).await?;
+    // `graph::validate` already holds `tasks FOR UPDATE` in canonical
+    // `nodes (asc) -> tasks` lock order. When this decomposition creates no new
+    // open children (e.g., pure shared-child decomposition referencing terminal
+    // children) and leaves zero non-terminal nodes in the task, bump
+    // `tasks.merge_version` so the merge reconciler picks up the task.
+    let task_ready_for_merge = req.children.is_empty()
+        && !sqlx::query_scalar::<_, bool>(super::verification::HAS_NON_TERMINAL_TASK_NODE)
+            .bind(&parent.task_id)
+            .fetch_one(&mut **tx)
+            .await?;
+    let merge_version: Option<i32> = if task_ready_for_merge {
+        Some(
+            sqlx::query_scalar(
+                "UPDATE tasks SET merge_version = merge_version + 1
+                 WHERE task_id = $1 RETURNING merge_version",
+            )
+            .bind(&parent.task_id)
+            .fetch_one(&mut **tx)
+            .await?,
+        )
+    } else {
+        None
+    };
 
     let outcome = CommitDecompositionOutcome {
         node_id: req.parent_node_id.clone(),
@@ -515,7 +542,9 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
             .detail_kv("shared_count", json!(outcome.shared_child_ids.len()))
             .detail_kv("kept_node_id", json!(kept_node_id))
             .detail_kv("keep_status", json!(outcome.keep_status))
-            .detail_kv("keep_reason", json!(outcome.keep_reason));
+            .detail_kv("keep_reason", json!(outcome.keep_reason))
+            .detail_kv("task_ready_for_merge", json!(task_ready_for_merge))
+            .detail_kv("merge_version", json!(merge_version));
         tracing::info!(
             target: CHECKPOINT_TARGET,
             checkpoint_json = %ev.to_json_line()
@@ -525,7 +554,7 @@ pub(crate) async fn execute_commit_decomposition_in_tx(
 }
 
 const LOCK_NODES_FOR_DECOMPOSITION: &str = "
-SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
+SELECT node_id, task_id, status, version, lease_epoch, claimed_by, lease_expires_at, statement,
        depends_on, min_tier, difficulty, preferred_tier, model_id, model_family, harness, harness_version
 FROM nodes
 WHERE node_id = ANY($1)
@@ -538,7 +567,7 @@ SELECT EXISTS(
     WHERE node_id = $1
       AND version = $2
       AND count_counterexample IS NOT NULL
-      AND count_counterexample::jsonb ->> 'disposition' = 'PENDING'
+      AND pm_json_text(count_counterexample, '$.disposition') = 'PENDING'
 )";
 
 const INSERT_CHILD_NODE: &str = "
@@ -571,12 +600,6 @@ SET status = 'DECOMPOSED',
     verify_attempts_used = 0,
     contributor = $4
 WHERE node_id = $5 AND lease_epoch = $6 AND version = $7";
-
-const INSTANCE_HAS_ACTIVE_LEASE: &str = "
-SELECT EXISTS(
-    SELECT 1 FROM nodes
-    WHERE claimed_by = $1 AND status = 'LEASED' AND lease_expires_at > $2
-)";
 
 // Fail closed on an unrecognized `keep_fallback` instead of treating every
 // non-`rollback` value as `open`; `open` is a skeleton-only fallback.

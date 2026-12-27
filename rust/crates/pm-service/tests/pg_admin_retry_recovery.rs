@@ -1,4 +1,6 @@
 //! Issue #1164 administrator recovery against PostgreSQL 16.
+#[path = "pg_admin_retry_recovery/cooldown.rs"]
+mod cooldown;
 #[path = "pg_admin_retry_recovery/negative.rs"]
 mod negative;
 
@@ -11,7 +13,8 @@ use pm_service::{
     auth::AuthContext,
     verifier::{
         ExternalVerifierApi, ExternalVerifierBridge, ExternalVerifierRuntime,
-        McpProofDispatchInput, TrustedJobStatus, VerifierLeanPayload, VerifierRequestEnvelope,
+        McpProofDispatchInput, SubmissionRecovery, TrustedJobStatus, VerifierLeanPayload,
+        VerifierRequestEnvelope,
     },
 };
 use serde_json::{json, Value};
@@ -64,11 +67,16 @@ async fn fixture() -> Option<(PgPoolHandle, Cleanup)> {
 #[derive(Default)]
 struct RecordingVerifier {
     enqueues: Mutex<usize>,
+    unbound: Mutex<bool>,
     fail_enqueue: Mutex<bool>,
+    uncertain: Mutex<bool>,
     fault_on_poll: Mutex<bool>,
 }
 #[async_trait]
 impl ExternalVerifierApi for RecordingVerifier {
+    fn supports_submitter_binding(&self) -> bool {
+        !*self.unbound.lock().unwrap()
+    }
     fn trusted_scope(&self) -> Option<(&str, &str)> {
         Some(("lean4:l1", "test-env"))
     }
@@ -82,6 +90,9 @@ impl ExternalVerifierApi for RecordingVerifier {
         );
         assert!(!payload.allow_sorry);
         *self.enqueues.lock().unwrap() += 1;
+        if *self.uncertain.lock().unwrap() {
+            return Err(DomainError::ServiceUnavailable("no response".into()));
+        }
         if *self.fail_enqueue.lock().unwrap() {
             return Err(DomainError::ServiceUnavailable("offline".into()));
         }
@@ -97,6 +108,12 @@ impl ExternalVerifierApi for RecordingVerifier {
         &self,
         _req: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
+        if *self.uncertain.lock().unwrap() {
+            return Err(DomainError::ServiceUnavailable("no response".into()));
+        }
+        if *self.fail_enqueue.lock().unwrap() {
+            return Err(DomainError::NotFound("not accepted".into()));
+        }
         if *self.fault_on_poll.lock().unwrap() {
             Ok(TrustedJobStatus::Completed {
                 outcome: "infra_fault".into(),
@@ -129,7 +146,7 @@ fn admin_auth() -> AuthContext {
 async fn seed_active_author(pool: &PgPoolHandle) {
     sqlx::query("INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend) VALUES ('recovery-task','Demo','True','[]','lean')")
         .execute(pool.pool()).await.unwrap();
-    sqlx::query("INSERT INTO nodes(task_id,node_id,statement,imports,status,difficulty,claimed_by,lease_expires_at,lease_epoch,model_id,model_family,harness,harness_version,depends_on) VALUES ('recovery-task','recovery-node','True','[]','LEASED','normal','original-author:agent',$1,4,'model','family','cli','1','[]')")
+    sqlx::query("INSERT INTO nodes(task_id,node_id,statement,imports,status,difficulty,lease_member_key,claimed_by,lease_expires_at,lease_epoch,model_id,model_family,harness,harness_version,depends_on) VALUES ('recovery-task','recovery-node','True','[]','LEASED','normal','original-author','original-author:agent',$1,4,'model','family','cli','1','[]')")
         .bind(NOW + 1000.0).execute(pool.pool()).await.unwrap();
     sqlx::query("INSERT INTO contribution_sessions(task_id,node_id,node_version,lease_epoch,agent_id,member_key,model_id,model_family,harness,harness_version,started_at,last_activity_at) VALUES ('recovery-task','recovery-node',1,4,'original-author:agent','original-author','model','family','cli','1',$1,$1)")
         .bind(NOW - 900.0).execute(pool.pool()).await.unwrap();
@@ -208,6 +225,11 @@ async fn admin_preview_is_read_only_and_execution_recovery_preserves_author_attr
     let bridge = ExternalVerifierBridge::new(PgRepositories::new(pool.clone()), api.clone());
     let repo = PgRepositories::new(pool.clone());
     let source_id = failed_submission(&pool, &bridge, &api).await;
+    // Task-level Lake merging is independent of this single leaf verification.
+    sqlx::query("UPDATE tasks SET merge_mode='multi_file'")
+        .execute(pool.pool())
+        .await
+        .unwrap();
     let source = repo.get_external_job(&source_id).await.unwrap().unwrap();
     let ids = vec![source.job_id.clone()];
     let admin = admin_auth();

@@ -1,12 +1,21 @@
 //! Explicit Host-admin recovery of a bounded set of incident job IDs.
 use super::{ExternalVerifierBridge, VerifierRequestEnvelope};
 use crate::auth::AuthContext;
-use pm_data::{repo::PgRepositories, DataError, ExternalVerifierRepository};
+use pm_data::{DataError, RecoveryRepository};
 use pm_domain::{DomainError, ExternalVerificationJobRecord};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
-pub type SubmissionRecovery = ExternalVerifierBridge<PgRepositories>;
+#[async_trait::async_trait]
+pub trait SubmissionRecovery: Send + Sync {
+    async fn recover_submissions(
+        &self,
+        auth: &AuthContext,
+        job_ids: &[String],
+        execute: bool,
+        now: f64,
+    ) -> Result<Value, DomainError>;
+}
 
 fn eligible_failure(result: &Value) -> bool {
     // ENV_FAULT alone also covers malformed receipts and unknown outcomes.
@@ -51,8 +60,9 @@ fn candidate(job: &ExternalVerificationJobRecord) -> Result<String, &'static str
         .map_err(|_| "missing_request")
 }
 
-impl SubmissionRecovery {
-    pub async fn recover_submissions(
+#[async_trait::async_trait]
+impl<R: RecoveryRepository> SubmissionRecovery for ExternalVerifierBridge<R> {
+    async fn recover_submissions(
         &self,
         auth: &AuthContext,
         job_ids: &[String],

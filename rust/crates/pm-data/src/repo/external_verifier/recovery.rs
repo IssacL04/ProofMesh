@@ -1,8 +1,16 @@
 //! Admin recovery of a frozen external proof submission. The source is never
 //! reopened. A new epoch with no agent owner fences ordinary prover writes.
-use super::*;
-use crate::repo::nodes::{INSERT_CONTRIBUTION_SESSION, PAUSED_TAG};
+use super::{
+    helpers::{
+        decode_external_job, decode_str_vec, load_leaf_context_in_tx, SELECT_EXTERNAL_JOB_COLUMNS,
+    },
+    mcp_jobs::insert_reserved_job,
+    *,
+};
+use crate::repo::nodes::INSERT_CONTRIBUTION_SESSION;
+use serde_json::json;
 use sha2::{Digest, Sha256};
+use sqlx::Row;
 
 type Tx<'a> = sqlx::Transaction<'a, sqlx::Postgres>;
 
@@ -58,11 +66,10 @@ async fn lock_context(
         }
     }
     let active: Option<bool> = sqlx::query_scalar(
-        "SELECT status = 'ACTIVE' AND dispatch_enabled = 1 AND NOT (tags::jsonb ? $2)
+        "SELECT status = 'ACTIVE' AND dispatch_enabled = 1
          FROM tasks WHERE task_id = $1 FOR UPDATE",
     )
     .bind(task)
-    .bind(PAUSED_TAG)
     .fetch_optional(&mut **tx)
     .await?;
     if active != Some(true) {
@@ -123,8 +130,21 @@ async fn author_session(
     Ok(rows.remove(0))
 }
 
-impl PgRepositories {
-    pub async fn reserve_recovery_job(
+#[async_trait]
+pub trait RecoveryRepository: ExternalVerifierRepository {
+    async fn reserve_recovery_job(
+        &self,
+        source: &ExternalVerificationJobRecord,
+        ctx: &LeafVerificationContext,
+        req: &CreateExternalVerificationJobRequest,
+        operator: &str,
+        execute: bool,
+    ) -> Result<(), DataError>;
+}
+
+#[async_trait]
+impl RecoveryRepository for PgRepositories {
+    async fn reserve_recovery_job(
         &self,
         source: &ExternalVerificationJobRecord,
         ctx: &LeafVerificationContext,
@@ -133,23 +153,6 @@ impl PgRepositories {
         execute: bool,
     ) -> Result<(), DataError> {
         let mut tx = self.pool.begin_read_write().await?;
-        let sql = format!(
-            "SELECT {SELECT_EXTERNAL_JOB_COLUMNS} FROM external_verification_jobs
-                           WHERE job_id=$1 FOR UPDATE"
-        );
-        let row = sqlx::query(&sql)
-            .bind(&source.job_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .ok_or_else(|| conflict("source_missing"))?;
-        if &decode_external_job(&row)? != source
-            || source.operation != "submit_proof"
-            || source.pending
-            || source.status != "DONE"
-            || source.verifier_target != "trusted"
-        {
-            return Err(conflict("source_changed"));
-        }
         if req.operation != source.operation
             || req.verifier_target != source.verifier_target
             || req.agent_id != source.agent_id
@@ -175,6 +178,23 @@ impl PgRepositories {
             || ctx.lease_expires_at.is_some()
         {
             return Err(conflict("node_not_open"));
+        }
+        let sql = format!(
+            "SELECT {SELECT_EXTERNAL_JOB_COLUMNS} FROM external_verification_jobs
+                           WHERE job_id=$1 FOR UPDATE"
+        );
+        let row = sqlx::query(&sql)
+            .bind(&source.job_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(|| conflict("source_missing"))?;
+        if &decode_external_job(&row)? != source
+            || source.operation != "submit_proof"
+            || source.pending
+            || source.status != "DONE"
+            || source.verifier_target != "trusted"
+        {
+            return Err(conflict("source_changed"));
         }
         let envelope: Value = serde_json::from_str(&source.verifier_request_json)
             .map_err(|_| conflict("invalid_source_request"))?;
@@ -236,8 +256,6 @@ impl PgRepositories {
         .bind(expires)
         .execute(&mut *tx)
         .await?;
-        crate::summary_changes::touch_node_summary_change(&mut tx, &req.node_id, &req.task_id)
-            .await?;
         tx.commit().await?;
         Ok(())
     }
@@ -250,7 +268,7 @@ pub(super) async fn release(
     if job.operation != "submit_proof" || !job.payload_json.contains("\"recovery\"") {
         return Ok(());
     }
-    let update = sqlx::query(
+    sqlx::query(
         "UPDATE nodes SET status='OPEN', lease_expires_at=NULL
          WHERE node_id=$1 AND lease_epoch=$2 AND status='LEASED' AND claimed_by IS NULL",
     )
@@ -258,9 +276,6 @@ pub(super) async fn release(
     .bind(job.lease_epoch)
     .execute(&mut **tx)
     .await?;
-    if update.rows_affected() == 1 {
-        crate::summary_changes::touch_node_summary_change(tx, &job.node_id, &job.task_id).await?;
-    }
     Ok(())
 }
 

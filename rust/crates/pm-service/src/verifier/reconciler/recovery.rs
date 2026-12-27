@@ -1,10 +1,57 @@
-use super::{random_job_id, ExternalVerifierBridge};
+use super::{contract_identifier, random_job_id, ExternalVerifierBridge, VerifierLeanPayload};
 use crate::verifier::{is_lean_l1_capability, VerifierRequestEnvelope};
-use pm_data::{repo::PgRepositories, ExternalVerifierRepository};
+use pm_data::RecoveryRepository;
 use pm_domain::{CreateExternalVerificationJobRequest, DomainError, ExternalVerificationJobRecord};
-use serde_json::{json, Value};
+use serde_json::Value;
 
-impl ExternalVerifierBridge<PgRepositories> {
+pub(super) fn leaf_payload(
+    ctx: &pm_domain::LeafVerificationContext,
+    assembled: super::super::assembly::AssembledLeanLeaf,
+    job_id: &str,
+    member: &str,
+    is_draft: bool,
+    trusted_cap: &str,
+    trusted_env: &str,
+) -> VerifierLeanPayload {
+    let req = VerifierRequestEnvelope {
+        schema_version: 1,
+        request_id: format!("pmjob-{}", &job_id[3..]),
+        project_id: contract_identifier("task", &ctx.task_id),
+        bench_id: crate::verifier::LEAN4_BENCH_ID.into(),
+        manifest_version: "1".into(),
+        work_id: contract_identifier("node", &ctx.node_id),
+        work_version: u64::try_from(ctx.node_version.max(1)).unwrap_or(1),
+        delivery_id: job_id.to_owned(),
+        capability: if is_draft {
+            "lean4:l1-draft".to_owned()
+        } else {
+            trusted_cap.to_owned()
+        },
+        environment_id: trusted_env.to_owned(),
+        content_sha256: assembled.content_sha256,
+    };
+    VerifierLeanPayload {
+        request: req,
+        source: assembled.source,
+        signatures: vec![assembled.signature],
+        allowed_imports: assembled.allowed_imports,
+        target_module: None,
+        allow_sorry: is_draft,
+        submitter_member_id: Some(member.to_owned()),
+    }
+}
+
+// No prover can renew an ownerless lease. Retire the job even if the verifier never answers.
+pub(super) fn expired(job: &ExternalVerificationJobRecord, now: f64) -> bool {
+    job.operation == "submit_proof"
+        && job.payload_json.contains("\"recovery\"")
+        && serde_json::from_str::<Value>(&job.payload_json)
+            .ok()
+            .and_then(|v| v["recovery"]["lease_expires_at"].as_f64())
+            .is_some_and(|expiry| expiry <= now)
+}
+
+impl<R: RecoveryRepository> ExternalVerifierBridge<R> {
     /// Rebuild and optionally re-dispatch a previously accepted leaf proof.
     pub(crate) async fn recover_one(
         &self,
@@ -102,6 +149,11 @@ impl ExternalVerifierBridge<PgRepositories> {
                 "trusted_verifier_unavailable".into(),
             ));
         };
+        if self.delivery_project.is_some() || !self.api.supports_submitter_binding() {
+            return Err(DomainError::Conflict(
+                "submitter_binding_unavailable".into(),
+            ));
+        }
         if !is_lean_l1_capability(trusted_cap) {
             return Err(DomainError::ServiceUnavailable(
                 "unsupported_trusted_capability".into(),
@@ -110,7 +162,7 @@ impl ExternalVerifierBridge<PgRepositories> {
         // Replay the same builder used by live MCP submissions. Only the job
         // and request IDs change. A crash before attach can leave pending-*
         // on a settled row, but the stored envelope must always match exactly.
-        let mut lean_payload = super::leaf_payload(
+        let mut lean_payload = leaf_payload(
             &ctx,
             assembled,
             &source.job_id,
@@ -163,42 +215,41 @@ impl ExternalVerifierBridge<PgRepositories> {
             return Ok(("eligible", None));
         }
 
-        let (status, saved) = if self.api.enqueue_trusted_lean(&lean_payload).await.is_err() {
-            let result = json!({
-                "ok": false,
-                "verified": false,
-                "trusted": false,
-                "draft_only": false,
-                "compiler_checked": false,
-                "execution_class": "ENV_FAULT",
-                "retryable": true,
-                "outcome": "infra_fault",
-                "failure_class": "environment",
-                "recovery_dispatch_failed": true,
-                "error": "recovery_dispatch_failed",
-            })
-            .to_string();
-            (
-                "dispatch_failed",
-                self.repo.complete_external_job(&job_id, &result, now).await,
+        // As in ordinary MCP dispatch, an enqueue error may hide a live job.
+        // Never manufacture a verifier environment verdict from a network error.
+        if let Err(err) = self.api.enqueue_trusted_lean(&lean_payload).await {
+            let rejected = match err {
+                DomainError::BadRequest(_) | DomainError::Conflict(_) => true,
+                _ => match self.api.poll_trusted_status(&lean_payload.request).await {
+                    Ok(_) => false,
+                    Err(DomainError::NotFound(_)) => true,
+                    Err(_) => return Ok(("pending_reconciliation", Some(job_id))),
+                },
+            };
+            if rejected {
+                return match self
+                    .repo
+                    .abort_reserved_external_job(&job_id, &ctx.node_id, next_epoch)
+                    .await
+                {
+                    Ok(()) => Ok(("dispatch_failed", None)),
+                    Err(_) => Ok(("pending_reconciliation", Some(job_id))),
+                };
+            }
+        }
+        let saved = self
+            .repo
+            .attach_external_job_request(
+                &job_id,
+                &lean_payload.request.request_id,
+                &recovery_req.verifier_request_json,
+                now,
             )
-        } else {
-            (
-                "submitted",
-                self.repo
-                    .attach_external_job_request(
-                        &job_id,
-                        &lean_payload.request.request_id,
-                        &recovery_req.verifier_request_json,
-                        now,
-                    )
-                    .await,
-            )
-        };
+            .await;
         // Reservation is durable even if acknowledgement persistence fails.
         // Preserve the job ID so operators can follow the normal sweeper.
         let status = if matches!(saved, Ok(Some(_))) {
-            status
+            "submitted"
         } else {
             "pending_reconciliation"
         };

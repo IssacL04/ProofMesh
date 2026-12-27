@@ -31,8 +31,21 @@ async fn invalid_evidence_and_changed_inputs_are_skipped_without_dispatch() {
     );
     assert!(!preview.to_string().contains("proof_body"));
 
+    *api.unbound.lock().unwrap() = true;
+    for execute in [false, true] {
+        let batch = bridge
+            .recover_submissions(&admin, ids, execute, NOW)
+            .await
+            .unwrap();
+        assert_eq!(batch["items"][0]["reason"], "submitter_binding_unavailable");
+    }
+    *api.unbound.lock().unwrap() = false;
+
     for mutation in [
         "UPDATE external_verification_jobs SET operation='verify_draft'",
+        "UPDATE external_verification_jobs SET operation='submit_skeleton'",
+        "UPDATE external_verification_jobs SET operation='replan_node'",
+        "UPDATE external_verification_jobs SET verifier_request_json=jsonb_set(verifier_request_json::jsonb,'{capability}','\"lean4:l1-draft\"')::text",
         "UPDATE external_verification_jobs SET result_json=jsonb_set(result_json::jsonb,'{outcome}','\"failed\"')::text",
         "UPDATE external_verification_jobs SET payload_json=(payload_json::jsonb - 'proof_body')::text",
         "UPDATE external_verification_jobs SET authenticated_member='wrong-author'",
@@ -45,8 +58,8 @@ async fn invalid_evidence_and_changed_inputs_are_skipped_without_dispatch() {
         sqlx::query(mutation).execute(pool.pool()).await.unwrap();
         let result = bridge.recover_submissions(&admin, ids, true, NOW).await.unwrap();
         assert_eq!(result["items"][0]["status"],"skipped","{mutation} {result}");
-        sqlx::query("UPDATE external_verification_jobs SET operation='submit_proof',authenticated_member='original-author',result_json=$1,payload_json=$2")
-            .bind(&original.result_json).bind(&original.payload_json).execute(pool.pool()).await.unwrap();
+        sqlx::query("UPDATE external_verification_jobs SET operation='submit_proof',authenticated_member='original-author',result_json=$1,payload_json=$2,verifier_request_json=$3")
+            .bind(&original.result_json).bind(&original.payload_json).bind(&original.verifier_request_json).execute(pool.pool()).await.unwrap();
         sqlx::query("UPDATE nodes SET version=1,statement='True',depends_on='[]',status='OPEN'").execute(pool.pool()).await.unwrap();
         sqlx::query("UPDATE tasks SET dispatch_enabled=1").execute(pool.pool()).await.unwrap();
     }
@@ -81,7 +94,7 @@ async fn recovery_and_ordinary_claim_are_mutually_exclusive() {
     let claim = ordinary_claim(NOW + 1.0);
     let (recovery, normal) = tokio::join!(
         bridge.recover_submissions(&admin, &ids, true, NOW + 1.0),
-        repo.claim_node(&claim)
+        repo.claim_node(&claim, &|_| false)
     );
     let response = recovery.unwrap();
     assert_ne!(
@@ -112,7 +125,10 @@ async fn concurrent_clicks_retry_after_fault_and_fence_stale_results() {
         .filter_map(|i| i["items"][0]["new_job_id"].as_str())
         .collect();
     assert_eq!(submitted.len(), 1, "{items:?}");
-    assert!(repo.claim_node(&ordinary_claim(NOW + 2.0)).await.is_err());
+    assert!(repo
+        .claim_node(&ordinary_claim(NOW + 2.0), &|_| false)
+        .await
+        .is_err());
     assert_eq!(bridge.reconcile_pending_mcp_jobs(NOW + 3.0).await, 1);
     let old = bridge
         .recover_submissions(&admin, &ids, true, NOW + 4.0)
@@ -153,17 +169,14 @@ async fn dispatch_failure_can_be_retried_and_timeout_cannot_release_a_new_lease(
         .unwrap();
     assert_eq!(failed["items"][0]["status"], "dispatch_failed", "{failed}");
     *api.fail_enqueue.lock().unwrap() = false;
-    let retry = [failed["items"][0]["new_job_id"]
-        .as_str()
-        .unwrap()
-        .to_owned()];
+    assert!(failed["items"][0].get("new_job_id").is_none());
     let batch = bridge
-        .recover_submissions(&admin, &retry, true, NOW + 2.0)
+        .recover_submissions(&admin, &ids, true, NOW + 2.0)
         .await
         .unwrap();
     assert_eq!(batch["items"][0]["status"], "submitted", "{batch}");
     let claim = ordinary_claim(NOW + 610.0);
-    repo.claim_node(&claim).await.unwrap();
+    repo.claim_node(&claim, &|_| false).await.unwrap();
     *api.fault_on_poll.lock().unwrap() = false;
     assert_eq!(bridge.reconcile_pending_mcp_jobs(NOW + 620.0).await, 1);
     let owner: String = sqlx::query_scalar("SELECT claimed_by FROM nodes WHERE status='LEASED'")
@@ -222,5 +235,49 @@ async fn distinct_job_ids_with_identical_proof_share_one_recovery() {
         "{repeated}"
     );
     assert_eq!(*api.enqueues.lock().unwrap(), 2);
+    cleanup.finish().await;
+}
+
+#[tokio::test]
+async fn uncertain_dispatch_expires_without_credit_and_requires_fresh_submission() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    let api = Arc::new(RecordingVerifier::default());
+    let repo = PgRepositories::new(pool.clone());
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let source = failed_submission(&pool, &bridge, &api).await;
+    let admin = admin_auth();
+    *api.uncertain.lock().unwrap() = true;
+    let response = bridge
+        .recover_submissions(&admin, std::slice::from_ref(&source), true, NOW + 2.0)
+        .await
+        .unwrap();
+    let item = &response["items"][0];
+    assert_eq!(item["status"], "pending_reconciliation", "{response}");
+    let id = item["new_job_id"].as_str().unwrap();
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(NOW + 601.0).await, 0);
+    assert_eq!(bridge.reconcile_pending_mcp_jobs(NOW + 603.0).await, 1);
+    let job = repo.get_external_job(id).await.unwrap().unwrap();
+    assert!(!job.pending);
+    let result: Value = serde_json::from_str(&job.result_json.unwrap()).unwrap();
+    assert_eq!(result["execution_class"], "LEASE_CONFLICT");
+    assert_eq!(result["retryable"], false);
+    let state:(String,Option<String>,Option<f64>,i64)=sqlx::query_as("SELECT status, claimed_by, lease_expires_at, (SELECT count(*) FROM contribution_sessions WHERE outcome='VERIFIED') FROM nodes WHERE node_id='recovery-node'").fetch_one(pool.pool()).await.unwrap();
+    assert_eq!(state, ("OPEN".into(), None, None, 0));
+    *api.uncertain.lock().unwrap() = false;
+    let repeated = bridge
+        .recover_submissions(&admin, &[source, id.to_owned()], true, NOW + 604.0)
+        .await
+        .unwrap();
+    assert_eq!(repeated["items"][0]["reason"], "already_recovered_or_busy");
+    assert_eq!(
+        repeated["items"][1]["reason"],
+        "not_retryable_environment_fault"
+    );
+    assert_eq!(*api.enqueues.lock().unwrap(), 2);
+    repo.claim_node(&ordinary_claim(NOW + 605.0), &|_| false)
+        .await
+        .unwrap();
     cleanup.finish().await;
 }
