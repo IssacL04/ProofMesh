@@ -610,6 +610,10 @@ impl fmt::Debug for HostConfig {
             .field("backend", &self.backend)
             .field("reclaim_interval", &self.reclaim_interval)
             .field("background_tasks", &self.background_tasks)
+            .field(
+                "background_lock_configured",
+                &self.background_lock_file.is_some(),
+            )
             .field("mcp_lease_ttl", &self.mcp_lease_ttl)
             .field("dispatch_guard_ttl", &self.dispatch_guard_ttl)
             .field(
