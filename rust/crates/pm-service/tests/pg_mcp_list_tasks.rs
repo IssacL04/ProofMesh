@@ -13,6 +13,27 @@ use std::sync::Arc;
 #[path = "pg_mcp_list_tasks/dispatch_claim.rs"]
 mod dispatch_claim;
 
+async fn catalog_mcp(repo: PgRepositories) -> McpService<PgRepositories> {
+    let tiers = TierConfig::new(
+        repo.init_model_tiers(&[], &Default::default())
+            .await
+            .unwrap(),
+    );
+    let live = LiveService::new((), (), &Default::default(), tiers.clone());
+    let planner = Arc::new(
+        RepositoryPlannerTools::new(repo.clone(), "lean")
+            .with_workbench(pm_service::WorkbenchService::new(repo.clone(), tiers)),
+    );
+    McpService::new(
+        repo,
+        McpConfig {
+            model_tiers: live.model_tier_catalog(),
+            ..Default::default()
+        }
+        .with_planner_tools(planner),
+    )
+}
+
 struct Cleanup {
     admin: PgPoolHandle,
     schema: String,
@@ -300,24 +321,7 @@ async fn dispatch_queue_honours_typed_limits_text_clients_and_task_tags() {
         .unwrap();
 
     let repo = PgRepositories::new(pool.clone());
-    let tiers = TierConfig::new(
-        repo.init_model_tiers(&[], &Default::default())
-            .await
-            .unwrap(),
-    );
-    let live = LiveService::new((), (), &Default::default(), tiers.clone());
-    let planner = Arc::new(
-        RepositoryPlannerTools::new(repo.clone(), "lean")
-            .with_workbench(pm_service::WorkbenchService::new(repo.clone(), tiers)),
-    );
-    let service = McpService::new(
-        repo,
-        McpConfig {
-            model_tiers: live.model_tier_catalog(),
-            ..Default::default()
-        }
-        .with_planner_tools(planner),
-    );
+    let service = catalog_mcp(repo).await;
     let session = McpSession::from_auth(AuthContext {
         member_id: Some("Plan".into()),
         primary_role: Some("planner".into()),
@@ -640,24 +644,7 @@ async fn skeleton_scope_agrees_for_direct_and_automatic_claims() {
                   ('submit_skeleton','maker','maker','r',1,'3','c','{"author_tier":"C","holes":[{"node_id":"low"}]}');"#,
     ).execute(pool.pool()).await.unwrap();
     let repo = PgRepositories::new(pool.clone());
-    let tiers = TierConfig::new(
-        repo.init_model_tiers(&[], &Default::default())
-            .await
-            .unwrap(),
-    );
-    let live = LiveService::new((), (), &Default::default(), tiers.clone());
-    let planner = Arc::new(
-        RepositoryPlannerTools::new(repo.clone(), "lean")
-            .with_workbench(pm_service::WorkbenchService::new(repo.clone(), tiers)),
-    );
-    let service = McpService::new(
-        repo,
-        McpConfig {
-            model_tiers: live.model_tier_catalog(),
-            ..Default::default()
-        }
-        .with_planner_tools(planner),
-    );
+    let service = catalog_mcp(repo).await;
     let session = McpSession::from_auth(AuthContext {
         member_id: Some("Ada".into()),
         primary_role: Some("prover".into()),
