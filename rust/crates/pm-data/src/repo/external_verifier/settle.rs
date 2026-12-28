@@ -298,7 +298,9 @@ pub(super) async fn commit_verified_proof_and_complete_job(
     // Keep the node lock across rollback of a rejected proof. The conflict
     // result also updates the job and inserts an audit row.
     // Recovery locks the author and sorted dependencies before the target.
-    if !existing.payload_json.contains("\"recovery\"") {
+    if !serde_json::from_str::<serde_json::Value>(&existing.payload_json)
+        .is_ok_and(|payload| payload.get("recovery").is_some())
+    {
         lock_job_node(&mut tx, job_id).await?;
     }
     let mut sp = tx.begin().await?;
