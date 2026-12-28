@@ -1155,25 +1155,28 @@ fn caddy_http2_early_response_with_timeouts_does_not_panic() {
     fs::write(
         &caddyfile,
         format!(
-            "{{\n    admin off\n    auto_https off\n    servers :{} {{\n        timeouts {{\n            read_header 10s\n            read_body 3s\n            idle 10s\n        }}\n    }}\n}}\nhttps://localhost:{} {{\n    tls {} {}\n    reverse_proxy {}\n}}\n",
+            "{{\n    admin off\n    auto_https off\n    servers {proxy_addr} {{\n        timeouts {{\n            read_header 10s\n            read_body 3s\n            idle 10s\n        }}\n    }}\n}}\nhttps://localhost:{} {{\n    bind {}\n    tls {} {}\n    reverse_proxy {}\n}}\n",
             proxy_addr.port(),
-            proxy_addr.port(),
+            proxy_addr.ip(),
             certificate.display(),
             private_key.display(),
             backend.addr
         ),
     )
     .unwrap();
-    let mut caddy_process = caddy()
-        .args(["run", "--adapter", "caddyfile", "--config"])
-        .arg(&caddyfile)
-        .env("XDG_CONFIG_HOME", dir.path().join("config"))
-        .env("XDG_DATA_HOME", dir.path().join("data"))
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-    let caddy_pid = caddy_process.id();
+    // Keep the child scoped to this test even if an HTTP/2 assertion unwinds.
+    let mut server = CaddyServer(
+        caddy()
+            .args(["run", "--adapter", "caddyfile", "--config"])
+            .arg(&caddyfile)
+            .env("XDG_CONFIG_HOME", dir.path().join("config"))
+            .env("XDG_DATA_HOME", dir.path().join("data"))
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let caddy_pid = server.0.id();
     let base_url = format!("https://localhost:{}", proxy_addr.port());
     wait_for_health(&format!("{base_url}/health"), "--http2", "2");
 
@@ -1227,14 +1230,10 @@ fn caddy_http2_early_response_with_timeouts_does_not_panic() {
     }
 
     assert!(
-        caddy_process.try_wait().unwrap().is_none(),
+        server.0.try_wait().unwrap().is_none(),
         "Caddy exited after concurrent early HTTP/2 responses"
     );
-    assert_eq!(
-        caddy_process.id(),
-        caddy_pid,
-        "Caddy PID changed unexpectedly"
-    );
+    assert_eq!(server.0.id(), caddy_pid, "Caddy PID changed unexpectedly");
     wait_for_health(&format!("{base_url}/health"), "--http2", "2");
     wait_for_health(&format!("{base_url}/health"), "--http1.1", "1.1");
 }
