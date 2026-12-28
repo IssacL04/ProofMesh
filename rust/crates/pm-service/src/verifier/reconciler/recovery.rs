@@ -220,9 +220,8 @@ impl<R: RecoveryRepository> ExternalVerifierBridge<R> {
         if let Err(err) = self.api.enqueue_trusted_lean(&lean_payload).await {
             let rejected = match err {
                 DomainError::BadRequest(_) | DomainError::Conflict(_) => true,
-                _ => match self.api.poll_trusted_status(&lean_payload.request).await {
+                _ => match self.api.probe_trusted_status(&lean_payload.request).await {
                     Ok(_) => false,
-                    Err(DomainError::NotFound(_)) => true,
                     Err(_) => return Ok(("pending_reconciliation", Some(job_id))),
                 },
             };

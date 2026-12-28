@@ -244,7 +244,7 @@ impl RecoveryRepository for PgRepositories {
         });
         let mut req = req.clone();
         req.payload_json = payload.to_string();
-        if insert_reserved_job(&mut tx, &req).await?.is_none() {
+        if insert_reserved_job(&mut tx, &req, None).await?.is_none() {
             return Err(conflict("duplicate_submission"));
         }
         sqlx::query(
