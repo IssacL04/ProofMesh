@@ -22,6 +22,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "pg_external_verifier_bridge/recovery.rs"]
+mod recovery;
 #[path = "pg_external_verifier_bridge/runner.rs"]
 mod runner;
 #[path = "pg_external_verifier_bridge/settlement.rs"]
@@ -95,6 +97,7 @@ async fn fixture(max_connections: u32) -> Option<(PgPoolHandle, PgRepositories, 
 struct RecordingTrustedApi {
     enqueued: Arc<Mutex<Vec<VerifierLeanPayload>>>,
     poll_result: Arc<Mutex<TrustedJobStatus>>,
+    reject_enqueue: Arc<AtomicBool>,
     fail_enqueue: Arc<AtomicBool>,
     lost_ack: Arc<AtomicBool>,
     poll_calls: Arc<AtomicUsize>,
@@ -108,6 +111,7 @@ impl RecordingTrustedApi {
             poll_result: Arc::new(Mutex::new(TrustedJobStatus::Pending {
                 state: "queued".into(),
             })),
+            reject_enqueue: Arc::default(),
             fail_enqueue: Arc::new(AtomicBool::new(false)),
             lost_ack: Arc::new(AtomicBool::new(false)),
             poll_calls: Arc::new(AtomicUsize::new(0)),
@@ -142,6 +146,9 @@ impl RecordingTrustedApi {
 
 #[async_trait]
 impl ExternalVerifierApi for RecordingTrustedApi {
+    fn supports_submitter_binding(&self) -> bool {
+        true
+    }
     fn trusted_scope(&self) -> Option<(&str, &str)> {
         Some(("lean4:l1", "env-test-1"))
     }
@@ -150,6 +157,9 @@ impl ExternalVerifierApi for RecordingTrustedApi {
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
+        if self.reject_enqueue.load(Ordering::SeqCst) {
+            return Err(DomainError::BadRequest("rejected".into()));
+        }
         if self.fail_enqueue.load(Ordering::SeqCst) {
             return Err(DomainError::ServiceUnavailable("verifier down".into()));
         }

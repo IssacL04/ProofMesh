@@ -86,23 +86,15 @@ python3 scripts/e2e_verifier_lanes.py --host rust/target/debug/pm-host \
 
 默认用合成的守卫与证书工具测试协议。可同时指定 `--toolkit-bin`、`--toolkit-repo` 以及 `--certificate-workspace` 使用已准入的真实工具和单独的测试工作区。与 #1102 的容量投影组合验证时加 `--check-capacity`。只有通过目标基线实测后才可宣告该环境具备相应能力。
 
-## 管理员重验已终止的正式提交（#1164）
+## 管理员重验正式提交（#1164）
 
-先确认事故已修复、Host 已启用管理员路由、Trusted L1 和后台对账。按事故记录收集原始 `vj_` 作业 ID，等待正常租约回收使节点回到 `OPEN`。每批 1 至 32 个 ID，按请求顺序处理。示例使用测试环境和占位 ID。
+修复环境后，等待节点回到 `OPEN`。Host 须启用管理员路由、后台对账和能传递原作者的 Trusted L1（同机 `PM_VERIFY_PLANS` 不支持）。仅接受有完整材料、原贡献会话及可重试 `infra_fault/environment` 终态证据的 `submit_proof`。多文件任务仅重验叶节点。
 
 ```bash
-url="$HOST/api/admin/submissions/recover"
-curl -fsS "$url" -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H 'Content-Type: application/json' -d '{"job_ids":["vj_example1","vj_example2"]}'
-# 核对 eligible 的节点和原作者，显式执行选中的作业
-curl -fsS "$url" -H "Authorization: Bearer $ADMIN_TOKEN" \
-  -H 'Content-Type: application/json' -d '{"job_ids":["vj_example1"],"execute":true}'
+curl -fsS "$HOST/api/admin/submissions/recover" -H "Authorization: Bearer $ADMIN_TOKEN" \
+  -H 'Content-Type: application/json' -d '{"job_ids":["vj_example"]}'
 ```
 
-预览不改库、不派发，也不返回源码。仅支持保留完整材料和原贡献会话的 Trusted L1 `submit_proof`，须有可重试的 `infra_fault/environment` 终态证据。多文件任务仅可重验单个叶节点，不触发多文件合并。不支持草稿、项目交付或冻结闭包。恢复必须通过能向验证器传递原作者身份的 `/v1/enqueue-lean` 通道。使用 `PM_VERIFY_PLANS` 的同机派发无法传递该身份，将跳过并返回 `submitter_binding_unavailable`。验证器可以修复实现，原环境、能力和重组后的证明输入仍须匹配。节点已被领取、任务暂停、依赖不满足、材料缺失或已有在途作业时跳过。相同节点和证明内容在批内只取首个合格项。
+每批 1–32 项，默认只预览。核对 `eligible` 的节点和作者后，加 `"execute":true` 逐项重查并派发。同节点同内容去重，`skipped` 附原因。成功归原作者，失败按代次释放，不重置冷却。
 
-响应的 `items` 逐项列出 `job_id` 和 `status`。预览返回 `eligible`，跳过项返回 `skipped` 和 `reason`。执行时逐项重查资格。`submitted` 表示已派发，返回 `new_job_id`。`dispatch_failed` 表示验证器拒绝请求或查无派发，预留已撤销，可用原 ID 重新预览。派发或数据库更新结果不明时返回 `pending_reconciliation` 和新 ID。批次非原子，连接中断后可重新预览。用管理员凭据访问 `GET /api/verification-jobs/{new_job_id}` 跟踪结果。旧作业保留，新作业的 `payload_json.recovery` 记录原作业、操作者和原贡献代次，最终结果写入同一行的 `result_json`。若新作业再次出现符合条件的环境故障，需用新 ID 重新预览。
-
-恢复占用最多 10 分钟。成功写回时复查代次、输入和原作者，沿用正常提交的贡献结算。失败时按代次释放占用，不重置上一次证明者的冷却时间。
-
-若排队超过 600 秒，对账将恢复作业标为不可重试的 `LEASE_CONFLICT`。此时旧 ID 受同内容去重保护，新 ID 没有环境故障证据，两者都不能再次恢复。待节点回到 `OPEN` 后，由证明者遵守正常冷却规则重新领取并通过 `submit_proof` 提交。不要手工恢复旧租约或修改旧作业。
+对 `submitted` 或 `pending_reconciliation`，用 `GET /api/verification-jobs/{new_job_id}` 查询。再次环境故障用新 ID，明确拒绝派发（`dispatch_failed`）用原 ID。超过 600 秒的 `LEASE_CONFLICT` 不可重验，须由证明者正常领取后重新提交。
