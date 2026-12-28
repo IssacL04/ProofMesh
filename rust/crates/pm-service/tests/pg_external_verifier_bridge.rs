@@ -628,27 +628,42 @@ async fn polled_via_bridge_is_still_lease_conflict(r: &BridgeRig, job_id: &str, 
 }
 
 // #1234. The original 1h lease outlasts the 30m dispatch extension.
-async fn queued_proof(r: &BridgeRig, node: &str) -> (String, f64) {
+async fn wait_for_blocked(holder: &mut sqlx::PgConnection) {
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM pg_locks WHERE NOT granted
+         AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
+    )
+    .fetch_one(&mut *holder)
+    .await
+    .unwrap()
+    {
+        tokio::task::yield_now().await;
+    }
+}
+
+async fn claimed_proof(r: &BridgeRig, node: &str) -> (McpProofDispatchInput, f64) {
     r.task(node).await;
     r.open_node(node, node).await;
     let lease = r.claim(node, "Ada:1", "Ada", T0, 3600.0).await;
-    let job = r
-        .bridge
-        .dispatch_mcp_proof(mcp_dispatch_input(
-            node,
-            "by trivial",
-            "Ada:1",
-            "Ada",
-            Some(lease.lease_epoch),
-            Some("final"),
-            true,
-            T0 + 1.0,
-        ))
-        .await
-        .unwrap();
+    let input = mcp_dispatch_input(
+        node,
+        "by trivial",
+        "Ada:1",
+        "Ada",
+        Some(lease.lease_epoch),
+        Some("final"),
+        true,
+        T0 + 1.0,
+    );
+    (input, lease.lease_expires_at)
+}
+
+async fn queued_proof(r: &BridgeRig, node: &str) -> (String, f64) {
+    let (input, deadline) = claimed_proof(r, node).await;
+    let job = r.bridge.dispatch_mcp_proof(input).await.unwrap();
     assert!(job.pending);
     r.api.set_completed("passed", true, None);
-    (job.job_id, lease.lease_expires_at)
+    (job.job_id, deadline)
 }
 
 async fn assert_expired_proof(r: &BridgeRig, job_id: &str, deadline: f64) {
@@ -710,19 +725,7 @@ async fn proof_settlement_checks_time_and_renewal_after_node_lock() {
                 .unwrap();
         }
         let release = async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (SELECT FROM pg_locks
-                     WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)))",
-                )
-                .fetch_one(&mut *holder)
-                .await
-                .unwrap();
-                if waiting {
-                    break;
-                }
-                tokio::task::yield_now().await;
-            }
+            wait_for_blocked(&mut holder).await;
             tokio::time::sleep(Duration::from_millis(120)).await;
             holder.commit().await.unwrap();
         };
@@ -1294,6 +1297,17 @@ async fn lost_ack_credits_only_the_original_live_lease_at_submission_time() {
         }
         let attached = r.repo.get_external_job(&job.job_id).await.unwrap().unwrap();
         assert!(attached.verifier_request_id.starts_with("pmjob-"));
+        // An expired reservation's stale 404 must not overwrite the recovered ACK.
+        if job.node_id == "expired" {
+            let current = r
+                .repo
+                .reconcile_unconfirmed_proof(&job, "{}", T0 + 91.)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(current.pending);
+            assert_eq!(current.verifier_request_id, attached.verifier_request_id);
+        }
     }
     assert_eq!(
         r.lease_activity("live").await,
