@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 
 #[test]
 fn verifiers_etag_ignores_heartbeat_timestamp_and_wait_age() {
@@ -192,13 +193,21 @@ async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
     let busy_snap = busy_client.fetch().await.unwrap();
     assert_eq!(busy_snap.busy_slots, 2);
     assert_eq!(busy_snap.leased_jobs, 2);
-    let summary = live_verifiers_summary("remote", "lean", false, Some(&busy_snap));
+    let summary = live_verifiers_summary(
+        "remote",
+        "lean",
+        false,
+        Some(&busy_snap),
+        true,
+        1,
+        1_700_000_010.0,
+    );
     assert_eq!(summary["busy_slots"], 2);
     assert_eq!(summary["jobs"]["CLAIMED"], 2);
     assert_eq!(summary["jobs"]["QUEUED"], 1);
     assert_eq!(summary["jobs"]["DONE"], 9);
     assert_eq!(summary["jobs"]["FAILED"], 1);
-    assert_eq!(capacity::project(Some(&partial))["L1"]["workers"], 1);
+    assert_eq!(capacity::lanes_only(Some(&partial))["L1"]["workers"], 1);
 
     // A legacy bridge can include a row already returned by /v1/stats.
     // Preserve the trusted row and do not count its slots a second time.
@@ -223,7 +232,7 @@ async fn pool_client_merges_trusted_and_draft_summary_and_degrades_on_404() {
     .fetch()
     .await
     .unwrap();
-    let lanes = capacity::project(Some(&mixed));
+    let lanes = capacity::lanes_only(Some(&mixed));
     assert_eq!(mixed.online_workers, 2);
     assert_eq!(mixed.total_slots, 5);
     assert_eq!(lanes["L1"]["workers"], 1);
@@ -256,7 +265,7 @@ fn project_verifier_pool_emits_online_and_total_workers() {
         TierConfig::default(),
     );
 
-    let empty = project_verifier_pool(&svc, None).unwrap();
+    let empty = project_verifier_pool(&svc, None, false, 0, 1_700_000_000.0).unwrap();
     assert_eq!(empty.payload["online_workers"], 0);
     assert_eq!(empty.payload["total_workers"], 0);
     assert_eq!(empty.payload["workers"], json!([]));
@@ -268,7 +277,7 @@ fn project_verifier_pool_emits_online_and_total_workers() {
         queued_draft_jobs: 4,
         ..Default::default()
     };
-    let populated = project_verifier_pool(&svc, Some(&snap)).unwrap();
+    let populated = project_verifier_pool(&svc, Some(&snap), true, 1, 1_700_000_000.0).unwrap();
     assert_eq!(populated.payload["online_workers"], 3);
     assert_eq!(populated.payload["total_workers"], 3);
     assert_eq!(populated.payload["jobs"]["QUEUED"], 4);
@@ -278,7 +287,8 @@ fn project_verifier_pool_emits_online_and_total_workers() {
         total_workers: 5,
         ..Default::default()
     };
-    let with_offline = project_verifier_pool(&svc, Some(&larger_total)).unwrap();
+    let with_offline =
+        project_verifier_pool(&svc, Some(&larger_total), true, 1, 1_700_000_000.0).unwrap();
     assert_eq!(with_offline.payload["online_workers"], 2);
     assert_eq!(with_offline.payload["total_workers"], 5);
 }
@@ -406,7 +416,7 @@ fn chronic_env_faults_worker_is_downgraded_and_telemetry_propagates() {
         peak_rss_mb: Some(json!({"count": 10, "p50_mb": 1024.0, "max_mb": 2048.0})),
         ..Default::default()
     };
-    let projected = project_verifier_pool(&svc, Some(&snap)).unwrap();
+    let projected = project_verifier_pool(&svc, Some(&snap), true, 1, 1_700_000_000.0).unwrap();
     assert_eq!(projected.payload["jobs"]["FAILED_ENV"], 100);
     assert_eq!(projected.payload["jobs"]["FAILED"], 94);
     assert_eq!(projected.payload["attempt_classes"]["ENV_FAULT"], 100);

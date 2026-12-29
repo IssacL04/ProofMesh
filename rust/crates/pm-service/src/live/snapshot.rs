@@ -51,6 +51,8 @@ pub(super) struct ProjectContext {
     pub runtime: RuntimeInfo,
     pub secrets: Arc<[String]>,
     pub presence: Arc<crate::presence::PresenceTracker>,
+    pub verifier_pool_configured: bool,
+    pub verifier_pool_sources_total: usize,
 }
 
 #[cfg(test)]
@@ -61,11 +63,14 @@ pub(super) fn project<R, S: SystemRepository>(
     window: Window,
     verifier_pool: Option<&verifiers::ExternalVerifierPoolSnapshot>,
 ) -> Result<Value, DomainError> {
+    let (verifier_pool_configured, verifier_pool_sources_total) = svc.verifier_pool_source_meta();
     let ctx = ProjectContext {
         tier_snapshot: svc.tier_snapshot(),
         runtime: svc.runtime()?,
         secrets: Arc::clone(&svc.secrets),
         presence: Arc::clone(&svc.presence),
+        verifier_pool_configured,
+        verifier_pool_sources_total,
     };
     project_with_context(&ctx, raw, tasks, window, verifier_pool)
 }
@@ -133,6 +138,9 @@ pub(super) fn project_with_context(
         &runtime.backend,
         !public,
         verifier_pool,
+        ctx.verifier_pool_configured,
+        ctx.verifier_pool_sources_total,
+        now,
     );
     let outcomes = json!({
         "tasks_total":raw.tasks.len(),"tasks_merged":raw.totals.tasks_merged,
