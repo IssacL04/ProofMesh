@@ -51,6 +51,12 @@ pub const DEFAULT_ORPHAN_GRACE: Duration = Duration::from_secs(300);
 /// metadata plus ancestor `lake-manifest.json` / `lean-toolchain` digests.
 const ENV_FULL_HASH_DIR_MAX_BYTES: u64 = 64 * 1024 * 1024;
 const ENV_FULL_HASH_BIN_MAX_BYTES: u64 = 64 * 1024 * 1024;
+// Symlink aliases are intentionally walked under each logical path so a
+// retargeted alias changes the environment fingerprint. These bounds keep a
+// malicious symlink DAG from turning fingerprinting into an unbounded walk.
+const MAX_ENV_WALK_ENTRIES: usize = 1_000_000;
+const MAX_ENV_WALK_DIRECTORIES: usize = 100_000;
+const MAX_ENV_WALK_DEPTH: usize = 256;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -275,62 +281,109 @@ fn collect_olean_artifacts(
     out: &mut Vec<(String, PathBuf, fs::Metadata)>,
     total_bytes: &mut u64,
 ) -> Result<(), String> {
-    let mut visited_dirs = BTreeSet::new();
-    visited_dirs.insert(directory_identity(root)?);
-    let mut stack = vec![(root.to_path_buf(), String::new())];
-    while let Some((dir, rel_prefix)) = stack.pop() {
-        let mut entries: Vec<_> = fs::read_dir(&dir)
-            .map_err(|e| format!("read LEAN_PATH dir {}: {e}", dir.display()))?
-            .collect::<Result<_, _>>()
-            .map_err(|e| format!("iterate LEAN_PATH dir {}: {e}", dir.display()))?;
-        entries.sort_by_key(|entry| entry.file_name());
-        for entry in entries {
-            let path = entry.path();
-            let ft = entry
-                .file_type()
-                .map_err(|e| format!("file_type {}: {e}", path.display()))?;
-            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-                continue;
-            };
-            let rel = if rel_prefix.is_empty() {
-                name.to_owned()
-            } else {
-                format!("{rel_prefix}/{name}")
-            };
-            if ft.is_dir() {
-                if visited_dirs.insert(directory_identity(&path)?) {
-                    stack.push((path, rel));
+    struct WalkState<'a> {
+        out: &'a mut Vec<(String, PathBuf, fs::Metadata)>,
+        total_bytes: &'a mut u64,
+        entries: usize,
+        directories: usize,
+    }
+
+    fn visit_directory(
+        dir: &Path,
+        rel_prefix: &str,
+        depth: usize,
+        ancestors: &mut BTreeSet<String>,
+        state: &mut WalkState<'_>,
+    ) -> Result<(), String> {
+        if depth > MAX_ENV_WALK_DEPTH {
+            return Err(format!(
+                "LEAN_PATH symlink traversal exceeded depth limit at {}",
+                dir.display()
+            ));
+        }
+        if state.directories >= MAX_ENV_WALK_DIRECTORIES {
+            return Err("LEAN_PATH symlink traversal exceeded directory limit".into());
+        }
+
+        let identity = directory_identity(dir)?;
+        if !ancestors.insert(identity.clone()) {
+            return Err(format!(
+                "symlink cycle detected while fingerprinting LEAN_PATH at {}",
+                dir.display()
+            ));
+        }
+        state.directories += 1;
+
+        let result = (|| {
+            let mut entries: Vec<_> = fs::read_dir(dir)
+                .map_err(|e| format!("read LEAN_PATH dir {}: {e}", dir.display()))?
+                .collect::<Result<_, _>>()
+                .map_err(|e| format!("iterate LEAN_PATH dir {}: {e}", dir.display()))?;
+            entries.sort_by_key(|entry| entry.file_name());
+            for entry in entries {
+                state.entries += 1;
+                if state.entries > MAX_ENV_WALK_ENTRIES {
+                    return Err("LEAN_PATH symlink traversal exceeded entry limit".into());
                 }
-                continue;
-            }
-            if ft.is_symlink() {
-                let target_meta = fs::metadata(&path).map_err(|e| {
-                    format!("unverifiable symlink {} in LEAN_PATH: {e}", path.display())
-                })?;
-                if target_meta.is_dir() {
-                    if visited_dirs.insert(directory_identity(&path)?) {
-                        stack.push((path, rel));
-                    }
+
+                let path = entry.path();
+                let ft = entry
+                    .file_type()
+                    .map_err(|e| format!("file_type {}: {e}", path.display()))?;
+                let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                let rel = if rel_prefix.is_empty() {
+                    name.to_owned()
+                } else {
+                    format!("{rel_prefix}/{name}")
+                };
+
+                let is_directory = if ft.is_dir() {
+                    true
+                } else if ft.is_symlink() {
+                    let target_meta = fs::metadata(&path).map_err(|e| {
+                        format!("unverifiable symlink {} in LEAN_PATH: {e}", path.display())
+                    })?;
+                    target_meta.is_dir()
+                } else {
+                    false
+                };
+                if is_directory {
+                    visit_directory(&path, &rel, depth + 1, ancestors, state)?;
                     continue;
                 }
-            } else if !ft.is_file() {
-                continue;
+                if !ft.is_file() && !ft.is_symlink() {
+                    continue;
+                }
+                if !(name.ends_with(".olean")
+                    || name.ends_with(".olean.server")
+                    || name.ends_with(".olean.private"))
+                {
+                    continue;
+                }
+                let meta =
+                    fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
+                if !meta.is_file() {
+                    continue;
+                }
+                *state.total_bytes = state.total_bytes.saturating_add(meta.len());
+                state.out.push((rel, path, meta));
             }
-            if !(name.ends_with(".olean")
-                || name.ends_with(".olean.server")
-                || name.ends_with(".olean.private"))
-            {
-                continue;
-            }
-            let meta = fs::metadata(&path).map_err(|e| format!("stat {}: {e}", path.display()))?;
-            if !meta.is_file() {
-                continue;
-            }
-            *total_bytes = total_bytes.saturating_add(meta.len());
-            out.push((rel, path, meta));
-        }
+            Ok(())
+        })();
+
+        ancestors.remove(&identity);
+        result
     }
-    Ok(())
+
+    let mut state = WalkState {
+        out,
+        total_bytes,
+        entries: 0,
+        directories: 0,
+    };
+    visit_directory(root, "", 0, &mut BTreeSet::new(), &mut state)
 }
 
 fn file_meta_token(meta: &fs::Metadata) -> String {
@@ -1172,7 +1225,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn env_fingerprint_follows_symlinked_packages_and_breaks_cycles() {
+    fn env_fingerprint_tracks_logical_symlink_alias_retargeting() {
         use std::os::unix::fs::symlink;
 
         let tmp = tempfile::tempdir().unwrap();
@@ -1180,24 +1233,45 @@ mod tests {
         fs::write(&lean_bin, b"lean-bin").unwrap();
 
         let base_dir = tmp.path().join("lib/lean");
-        let external_pkg = tmp.path().join("store/CustomPkg");
+        let a_dir = base_dir.join("A");
+        let b_dir = base_dir.join("B");
         fs::create_dir_all(&base_dir).unwrap();
-        fs::create_dir_all(&external_pkg).unwrap();
+        fs::create_dir_all(&a_dir).unwrap();
+        fs::create_dir_all(&b_dir).unwrap();
         fs::write(base_dir.join("Std.olean"), b"std-v1").unwrap();
-        fs::write(external_pkg.join("Mod.olean"), b"pkg-v1").unwrap();
+        fs::write(a_dir.join("Mod.olean"), b"module-from-a").unwrap();
+        fs::write(b_dir.join("Mod.olean"), b"module-from-b").unwrap();
 
-        symlink(&external_pkg, base_dir.join("CustomPkg")).unwrap();
-        // The package links back to the LEAN_PATH root. Directory identity
-        // tracking must terminate this cycle without dropping Mod.olean.
-        symlink(&base_dir, external_pkg.join("LoopBack")).unwrap();
+        let alias = base_dir.join("S");
+        symlink(&a_dir, &alias).unwrap();
 
         let lp = base_dir.to_string_lossy().into_owned();
-        let fp1 = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp).unwrap();
-        fs::write(external_pkg.join("Mod.olean"), b"pkg-v2").unwrap();
-        let fp2 = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp).unwrap();
+        let fp_a = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink(&b_dir, &alias).unwrap();
+        let fp_b = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp).unwrap();
         assert_ne!(
-            fp1, fp2,
-            "a changed .olean below a symlinked LEAN_PATH package must invalidate the fingerprint"
+            fp_a, fp_b,
+            "retargeting S from A to B must change the fingerprint even after A and B were visited"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn env_fingerprint_fails_closed_on_symlink_cycles() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let lean_bin = tmp.path().join("fake-lean");
+        let base_dir = tmp.path().join("lib/lean");
+        fs::write(&lean_bin, b"lean-bin").unwrap();
+        fs::create_dir_all(&base_dir).unwrap();
+        fs::write(base_dir.join("Std.olean"), b"std-v1").unwrap();
+        symlink(&base_dir, base_dir.join("Loop")).unwrap();
+
+        let lp = base_dir.to_string_lossy().into_owned();
+        let error = compute_env_fingerprint(&lean_bin, "Lean (version 4.36.0)", &lp)
+            .expect_err("a genuine symlink cycle must fail closed");
+        assert!(error.contains("symlink cycle"), "{error}");
     }
 }
