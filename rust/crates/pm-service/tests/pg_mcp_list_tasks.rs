@@ -14,6 +14,13 @@ use std::sync::Arc;
 mod dispatch_claim;
 
 async fn catalog_mcp(repo: PgRepositories) -> McpService<PgRepositories> {
+    catalog_mcp_with_config(repo, McpConfig::default()).await
+}
+
+async fn catalog_mcp_with_config(
+    repo: PgRepositories,
+    config: McpConfig,
+) -> McpService<PgRepositories> {
     let tiers = TierConfig::new(
         repo.init_model_tiers(&[], &Default::default())
             .await
@@ -28,7 +35,7 @@ async fn catalog_mcp(repo: PgRepositories) -> McpService<PgRepositories> {
         repo,
         McpConfig {
             model_tiers: live.model_tier_catalog(),
-            ..Default::default()
+            ..config
         }
         .with_planner_tools(planner),
     )

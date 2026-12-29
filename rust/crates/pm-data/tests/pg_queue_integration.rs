@@ -588,6 +588,16 @@ impl QueueCasFixture {
             .unwrap()
     }
 
+    async fn lease_deadlines(&self, node_id: &str) -> (f64, Option<f64>) {
+        sqlx::query_as(
+            "SELECT lease_expires_at, initial_activity_deadline_at FROM nodes WHERE node_id = $1",
+        )
+        .bind(node_id)
+        .fetch_one(self.pool.pool())
+        .await
+        .unwrap()
+    }
+
     async fn verify_attempts_used(&self, node_id: &str) -> i32 {
         sqlx::query_scalar("SELECT verify_attempts_used FROM nodes WHERE node_id = $1")
             .bind(node_id)
@@ -988,7 +998,7 @@ async fn commit_verified_proof_is_atomic_idempotent_and_cas_safe() {
         lr.lease_epoch,
         lr.version,
         "rb-sub",
-        &"9".repeat(64),
+        &rres.record.request_digest,
         t0 + 2.0,
     );
     let err = f
@@ -1019,7 +1029,7 @@ async fn commit_verified_proof_is_atomic_idempotent_and_cas_safe() {
             .fetch_one(f.pool.pool())
             .await
             .unwrap();
-    assert_eq!(rb_node, ("LEASED".into(), None));
+    assert_eq!(rb_node, ("VERIFYING".into(), None));
     assert_eq!(
         f.session_tokens("rb-leaf", lr.lease_epoch).await,
         ("ACTIVE".into(), 0, 0, 0)
@@ -1154,6 +1164,56 @@ async fn concurrent_leaf_commits_succeed_above_single_file_merge_threshold() {
 }
 
 #[tokio::test]
+async fn inline_plan_preparation_defers_lease_activity_until_fallback_acceptance() {
+    let Some(f) = queue_cas_fixture("pm_ext_inline", 2).await else {
+        return;
+    };
+    f.insert_task("t").await;
+    f.insert_open_node("t", "n").await;
+    let lease = f.claim("n", "Ada:1", "Ada", 100.).await;
+    let mut req = external_reserve_req(
+        "submit_refinement",
+        &format!("vj_{:032x}", 1),
+        "n",
+        "t",
+        "Ada:1",
+        "Ada",
+        lease.lease_epoch,
+        lease.version,
+        "sub",
+        110.,
+    );
+    req.verifier_request_id = "pending-inline".into();
+    let job = f.repo.reserve_external_job(&req).await.unwrap().record;
+    let inline = f
+        .repo
+        .replace_decomposition_plan(
+            &job,
+            &job.verifier_request_id,
+            r#"{"plan":"inline"}"#,
+            "{}",
+            111.,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.lease_deadlines("n").await, (700., Some(700.)));
+    f.repo
+        .replace_decomposition_plan(
+            &inline,
+            "pmjob-original",
+            &req.verifier_request_json,
+            &req.payload_json,
+            115.,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.lease_deadlines("n").await, (1310., None));
+    f.cleanup().await;
+}
+
+#[tokio::test]
 async fn reserve_external_job_guards_budget_and_abort_compensate() {
     let Some(f) = queue_cas_fixture("pm_ext_res", 4).await else {
         return;
@@ -1245,12 +1305,12 @@ async fn reserve_external_job_guards_budget_and_abort_compensate() {
         "rejected reservations must not clear initial_activity_deadline_at"
     );
 
-    // Positive reserve: used + 1, initial_activity_deadline_at cleared, lease_expires_at <= session_deadline_at.
+    // Reserve an attempt but defer lease activity until the verifier accepts.
     sqlx::query("UPDATE nodes SET verify_attempts_used = 0 WHERE node_id = 'n-res'")
         .execute(f.pool.pool())
         .await
         .unwrap();
-    let ok_req = external_reserve_req(
+    let mut ok_req = external_reserve_req(
         "verify_draft",
         &format!("vj_{:032x}", 0xc002),
         "n-res",
@@ -1262,17 +1322,20 @@ async fn reserve_external_job_guards_budget_and_abort_compensate() {
         "sub-ok",
         t0 + 10.0,
     );
+    ok_req.verifier_request_id = "pending-first".into();
     let reserved = f.repo.reserve_external_job(&ok_req).await.unwrap();
     assert!(reserved.inserted);
     assert_eq!(f.verify_attempts_used("n-res").await, 1);
-    let (exp, init_dl): (Option<f64>, Option<f64>) = sqlx::query_as(
-        "SELECT lease_expires_at, initial_activity_deadline_at FROM nodes WHERE node_id = 'n-res'",
-    )
-    .fetch_one(f.pool.pool())
-    .await
-    .unwrap();
-    assert_eq!(init_dl, None);
-    assert!(exp.is_some_and(|e| e <= session_deadline && e >= t0 + 600.0));
+    let initial = (t0 + 600., Some(t0 + 600.));
+    assert_eq!(f.lease_deadlines("n-res").await, initial);
+    // Losing the envelope CAS must roll back the entire attempted acknowledgement.
+    assert!(f
+        .repo
+        .attach_external_job_request(&ok_req.job_id, "req-first", "wrong", t0 + 11.)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(f.lease_deadlines("n-res").await, initial);
 
     // abort_reserved_external_job deletes pending job and decrements verify_attempts_used back.
     f.repo
@@ -1287,8 +1350,10 @@ async fn reserve_external_job_guards_budget_and_abort_compensate() {
         .unwrap()
         .is_none());
 
-    // Completed (non-pending) job cannot be aborted/deleted by abort_reserved_external_job.
-    let done_req = external_reserve_req(
+    assert_eq!(f.lease_deadlines("n-res").await, initial);
+
+    // An accepted job caps the expiry at the session deadline and is no longer abortable.
+    let mut done_req = external_reserve_req(
         "verify_draft",
         &format!("vj_{:032x}", 0xc003),
         "n-res",
@@ -1300,7 +1365,24 @@ async fn reserve_external_job_guards_budget_and_abort_compensate() {
         "sub-done",
         t0 + 20.0,
     );
+    done_req.verifier_request_id = "pending-second".into();
     f.repo.reserve_external_job(&done_req).await.unwrap();
+    f.repo
+        .attach_external_job_request(
+            &done_req.job_id,
+            "req-second",
+            &done_req.verifier_request_json,
+            t0 + 21.,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(f.lease_deadlines("n-res").await, (session_deadline, None));
+    f.repo
+        .abort_reserved_external_job(&done_req.job_id, "n-res", epoch)
+        .await
+        .unwrap();
+    assert_eq!(f.verify_attempts_used("n-res").await, 1);
     f.repo
         .complete_external_job(
             &done_req.job_id,
@@ -1609,46 +1691,7 @@ async fn complete_external_job_refund_verify_attempts_is_atomic_idempotent_and_e
         "replaying already-settled infra_fault must not double-refund"
     );
 
-    // 5. Defense-in-depth: submit_proof with refund_verify_attempt=true must NOT decrement draft budget.
-    let submit1 = external_reserve_req(
-        "submit_proof",
-        &format!("vj_{:032x}", 0xd003),
-        "n-ref",
-        "t-ref",
-        "Ada:1",
-        "Ada",
-        lease1.lease_epoch,
-        lease1.version,
-        "sub-s1",
-        t0 + 6.0,
-    );
-    assert!(
-        f.repo
-            .reserve_external_job(&submit1)
-            .await
-            .unwrap()
-            .inserted
-    );
-    let settled_submit = f
-        .repo
-        .complete_external_job(
-            &submit1.job_id,
-            &submit1.verifier_request_json,
-            r#"{"ok":false,"compiler_checked":false,"execution_class":"ENV_FAULT","retryable":true}"#,
-            true,
-            t0 + 7.0,
-        )
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!settled_submit.pending);
-    assert_eq!(
-        f.verify_attempts_used("n-ref").await,
-        1,
-        "submit_proof must never decrement verify_attempts_used"
-    );
-
-    // 6. Settling draft2 with refund_verify_attempt=false (compiler-checked PROOF_REJECTED) keeps budget spent.
+    // 5. Settling draft2 with refund_verify_attempt=false (compiler-checked PROOF_REJECTED) keeps budget spent.
     let settled2 = f
         .repo
         .complete_external_job(
@@ -1681,7 +1724,7 @@ async fn complete_external_job_refund_verify_attempts_is_atomic_idempotent_and_e
         Err(DataError::Conflict(msg)) if msg.contains("max_verify_attempts")
     ));
 
-    // 7. Stale lease_epoch fencing: reserve a draft on lease1 (bump cap to 2), expire lease1,
+    // 6. Stale lease_epoch fencing: reserve a draft on lease1 (bump cap to 2), end lease1,
     //    claim lease2 and consume 1 draft attempt, then settle lease1's draft with refund=true ->
     //    lease2's verify_attempts_used must remain 1.
     sqlx::query("UPDATE nodes SET max_verify_attempts = 2 WHERE node_id = 'n-ref'")
@@ -1707,6 +1750,52 @@ async fn complete_external_job_refund_verify_attempts_is_atomic_idempotent_and_e
             .unwrap()
             .inserted
     );
+    // A final leaves both draft attempts intact until settlement closes the
+    // entire lease. A replay with refund=true must not touch its successor.
+    let submit1 = external_reserve_req(
+        "submit_proof",
+        &format!("vj_{:032x}", 0xd003),
+        "n-ref",
+        "t-ref",
+        "Ada:1",
+        "Ada",
+        lease1.lease_epoch,
+        lease1.version,
+        "sub-s1",
+        t0 + 11.0,
+    );
+    assert!(
+        f.repo
+            .reserve_external_job(&submit1)
+            .await
+            .unwrap()
+            .inserted
+    );
+    assert_eq!(f.verify_attempts_used("n-ref").await, 2);
+    let settled_submit = f
+        .repo
+        .complete_external_job(
+            &submit1.job_id,
+            &submit1.verifier_request_json,
+            r#"{"ok":false,"compiler_checked":false,"execution_class":"ENV_FAULT","retryable":true}"#,
+            true,
+            t0 + 12.0,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!settled_submit.pending);
+    assert_eq!(f.verify_attempts_used("n-ref").await, 0);
+    assert_eq!(
+        f.repo
+            .get_lease_status("n-ref", None, t0 + 13.)
+            .await
+            .unwrap()
+            .unwrap()
+            .status,
+        "OPEN"
+    );
+
     let lease2 = f.claim("n-ref", "Bob:1", "Bob", t0 + 10_000.0).await;
     assert_eq!(lease2.lease_epoch, lease1.lease_epoch + 1);
     assert_eq!(f.verify_attempts_used("n-ref").await, 0);
@@ -1731,6 +1820,21 @@ async fn complete_external_job_refund_verify_attempts_is_atomic_idempotent_and_e
     );
     assert_eq!(f.verify_attempts_used("n-ref").await, 1);
 
+    f.repo
+        .complete_external_job(
+            &submit1.job_id,
+            &submit1.verifier_request_json,
+            "{}",
+            true,
+            t0 + 10_002.,
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.verify_attempts_used("n-ref").await,
+        1,
+        "a replayed final cannot refund a new lease"
+    );
     let settled_stale = f
         .repo
         .complete_external_job(

@@ -41,6 +41,7 @@ pub(super) async fn reserve_external_job(
     repo: &PgRepositories,
     req: &CreateExternalVerificationJobRequest,
 ) -> Result<ReserveExternalJobOutcome, DataError> {
+    let started = std::time::Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
 
     // Fast-path replay lookup before taking a write lock on `nodes`.
@@ -52,10 +53,22 @@ pub(super) async fn reserve_external_job(
         });
     }
 
-    // Lock the node row to serialize lease checks, attempt budgets, and
-    // activity/expiry updates before inserting the reservation row.
+    // Converting an expiring lease to a durable slot must serialize with
+    // claims that might otherwise count it as expired while we wait.
+    let formal = req.operation == "submit_proof";
+    if formal {
+        crate::repo::nodes::member_quota::lock_claim_gates(
+            &mut tx,
+            &req.member_id,
+            &req.agent_id,
+            true,
+        )
+        .await?;
+    }
+    // Serialize lease checks and attempt budgets. Only a confirmed enqueue
+    // counts as activity, even when the verifier response is ambiguous.
     let node = sqlx::query(
-        "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at,
+        "SELECT task_id, status, version, lease_epoch, claimed_by, lease_expires_at, lease_member_key,
                 session_deadline_at, max_verify_attempts, verify_attempts_used
          FROM nodes WHERE node_id = $1 FOR UPDATE",
     )
@@ -69,9 +82,7 @@ pub(super) async fn reserve_external_job(
     // Lock-free MVCC replay re-check AFTER holding `nodes FOR UPDATE`: all
     // inserts for `node_id` serialize on this node lock, so any conflicting
     // row is already visible here without waiting on `external_verification_jobs`.
-    // This prevents `INSERT ... ON CONFLICT` from blocking on concurrent
-    // `abort_reserved_external_job` / `complete_external_job` / settlement
-    // transactions that hold `external_verification_jobs -> nodes` (`40P01`).
+    // Keep this lookup lock-free and preserve nodes -> jobs lock order.
     if let Some(record) = find_external_job_for_req_in_tx(&mut tx, req).await? {
         tx.commit().await?;
         return Ok(ReserveExternalJobOutcome {
@@ -88,6 +99,7 @@ pub(super) async fn reserve_external_job(
     let max_verify_attempts: Option<i32> = node.try_get("max_verify_attempts")?;
     let verify_attempts_used: i32 = node.try_get("verify_attempts_used")?;
 
+    let checked_at = req.now + started.elapsed().as_secs_f64();
     let replan = pm_domain::is_replan_verification_job(&req.operation);
     if replan {
         if version != req.node_version
@@ -103,7 +115,13 @@ pub(super) async fn reserve_external_job(
         }
     } else if status != "LEASED"
         || claimed_by.as_deref() != Some(req.agent_id.as_str())
-        || !lease_expires_at.is_some_and(|exp| exp > req.now)
+        || !lease_expires_at.is_some_and(|exp| exp > checked_at)
+        || (formal
+            && (req.verifier_target != "trusted"
+                || node
+                    .try_get::<Option<&str>, _>("lease_member_key")?
+                    .is_some_and(|key| key != req.member_id)
+                || node.try_get::<&str, _>("task_id")? != req.task_id))
         || current_epoch != req.lease_epoch
         || version != req.node_version
     {
@@ -112,7 +130,7 @@ pub(super) async fn reserve_external_job(
             req.operation
         )));
     }
-    if !replan && session_deadline_at.is_some_and(|deadline| deadline <= req.now) {
+    if !replan && session_deadline_at.is_some_and(|deadline| deadline <= checked_at) {
         return Err(DataError::Conflict(
             "lease session deadline has passed".into(),
         ));
@@ -123,13 +141,13 @@ pub(super) async fn reserve_external_job(
             agent_id, member_id, authenticated_member, instance_session,
             submission_id, explicit_submission, request_digest, payload_json,
             verifier_target, verifier_request_id, verifier_request_json,
-            status, pending, result_json, created_at, updated_at
+            status, pending, result_json, created_at, updated_at, lease_extension_until
          ) VALUES (
             $1, $2, $3, $4, $5, $6,
             $7, $8, $9, $10,
             $11, $12, $13, $14,
             $15, $16, $17,
-            'QUEUED', TRUE, NULL, $18, $18
+            'QUEUED', TRUE, NULL, $18, $18, $19
          )
          ON CONFLICT (operation, member_id, agent_id, node_id, lease_epoch, submission_id)
          DO NOTHING
@@ -154,59 +172,31 @@ pub(super) async fn reserve_external_job(
         .bind(&req.verifier_request_id)
         .bind(&req.verifier_request_json)
         .bind(req.now)
+        .bind((!replan).then_some(req.now + req.lease_ttl_seconds.max(60.0)))
         .fetch_optional(&mut *tx)
         .await?;
 
     let outcome = if let Some(row) = inserted {
-        // A planner or proposer may be verifying a node leased to someone else.
-        // Never extend, charge, or otherwise touch that Prover's session.
-        if replan {
-            let record = decode_external_job(&row)?;
-            tx.commit().await?;
-            return Ok(ReserveExternalJobOutcome {
-                record,
-                inserted: true,
-            });
+        if formal {
+            sqlx::query(
+                "UPDATE nodes SET status = 'VERIFYING', verifying_job_id = $2 WHERE node_id = $1",
+            )
+            .bind(&req.node_id)
+            .bind(&req.job_id)
+            .execute(&mut *tx)
+            .await?;
         }
-        if req.operation == "verify_draft"
-            && max_verify_attempts.is_some_and(|max| verify_attempts_used >= max)
-        {
-            return Err(DataError::Conflict(
-                "max_verify_attempts budget exhausted for this lease".into(),
-            ));
+        if req.operation == "verify_draft" {
+            if max_verify_attempts.is_some_and(|max| verify_attempts_used >= max) {
+                return Err(DataError::Conflict(
+                    "max_verify_attempts budget exhausted for this lease".into(),
+                ));
+            }
+            sqlx::query("UPDATE nodes SET verify_attempts_used = verify_attempts_used + 1 WHERE node_id = $1")
+                .bind(&req.node_id)
+                .execute(&mut *tx)
+                .await?;
         }
-        let proposed_expiry = req.now + req.lease_ttl_seconds.max(60.0);
-        let next_expiry = lease_expires_at
-            .unwrap_or(req.now)
-            .max(proposed_expiry)
-            .min(session_deadline_at.unwrap_or(f64::INFINITY));
-        sqlx::query(
-            "UPDATE nodes
-             SET initial_activity_deadline_at = NULL,
-                 lease_expires_at = $1,
-                 verify_attempts_used = verify_attempts_used
-                     + CASE WHEN $4 = 'verify_draft' THEN 1 ELSE 0 END
-             WHERE node_id = $2 AND lease_epoch = $3",
-        )
-        .bind(next_expiry)
-        .bind(&req.node_id)
-        .bind(current_epoch)
-        .bind(&req.operation)
-        .execute(&mut *tx)
-        .await?;
-
-        sqlx::query(
-            "UPDATE contribution_sessions
-             SET last_activity_at = GREATEST(last_activity_at, $1),
-                 active_seconds = GREATEST(0.0, GREATEST(last_activity_at, $1) - started_at)
-             WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'",
-        )
-        .bind(req.now)
-        .bind(&req.node_id)
-        .bind(current_epoch)
-        .execute(&mut *tx)
-        .await?;
-
         ReserveExternalJobOutcome {
             record: decode_external_job(&row)?,
             inserted: true,
@@ -226,6 +216,65 @@ pub(super) async fn reserve_external_job(
     Ok(outcome)
 }
 
+// Lock nodes before jobs, just like abort and settlement. The caller must roll
+// this back if its request CAS loses. Never revive a lease that expired during
+// the RPC or while waiting for the node lock, or credit a replacement holder.
+async fn begin_request_update<'a>(
+    repo: &'a PgRepositories,
+    job_id: &str,
+    request_id: &str,
+    now: f64,
+) -> Result<sqlx::Transaction<'a, sqlx::Postgres>, DataError> {
+    let started = std::time::Instant::now();
+    let mut tx = repo.pool.begin_read_write().await?;
+    // Preparing an inline plan retains the placeholder. Its fallback may
+    // transition directly to an acknowledged request via plan replacement.
+    if request_id.starts_with("pending-") {
+        return Ok(tx);
+    }
+    let node = sqlx::query(
+        "SELECT 1 FROM nodes n JOIN external_verification_jobs j ON j.node_id = n.node_id
+         WHERE j.job_id = $1 AND j.pending AND j.lease_extension_until IS NOT NULL
+           AND j.verifier_request_id LIKE 'pending-%' FOR UPDATE OF n",
+    )
+    .bind(job_id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if node.is_none() {
+        return Ok(tx);
+    }
+
+    // Re-read the job after waiting. Use the original submission clock, even
+    // when a later status probe recovers an acknowledgement lost in transit.
+    sqlx::query(
+        "WITH credited AS (
+            UPDATE nodes n
+            SET initial_activity_deadline_at = NULL,
+                lease_expires_at = LEAST(n.session_deadline_at,
+                    GREATEST(n.lease_expires_at, j.lease_extension_until))
+            FROM external_verification_jobs j
+            WHERE j.job_id = $1 AND j.pending AND j.lease_extension_until IS NOT NULL
+              AND j.verifier_request_id LIKE 'pending-%'
+              AND n.node_id = j.node_id AND n.version = j.node_version
+              AND n.lease_epoch = j.lease_epoch AND n.claimed_by = j.agent_id
+              AND (n.status = 'LEASED' OR n.verifying_job_id = j.job_id)
+              AND n.lease_expires_at > $2
+              AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $2)
+            RETURNING n.node_id, n.lease_epoch, j.created_at
+         )
+         UPDATE contribution_sessions s
+         SET last_activity_at = GREATEST(s.last_activity_at, c.created_at),
+             active_seconds = GREATEST(0.0, GREATEST(s.last_activity_at, c.created_at) - s.started_at)
+         FROM credited c
+         WHERE s.node_id = c.node_id AND s.lease_epoch = c.lease_epoch AND s.outcome = 'ACTIVE'",
+    )
+    .bind(job_id)
+    .bind(now + started.elapsed().as_secs_f64())
+    .execute(&mut *tx)
+    .await?;
+    Ok(tx)
+}
+
 pub(super) async fn replace_decomposition_plan(
     repo: &PgRepositories,
     job: &ExternalVerificationJobRecord,
@@ -241,7 +290,7 @@ pub(super) async fn replace_decomposition_plan(
          WHERE job_id = $1 AND verifier_request_json = $2 AND pending
          RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
     );
-    let mut tx = repo.pool.begin_read_write().await?;
+    let mut tx = begin_request_update(repo, &job.job_id, request_id, now).await?;
     let row = sqlx::query(&sql)
         .bind(&job.job_id)
         .bind(&job.verifier_request_json)
@@ -251,8 +300,13 @@ pub(super) async fn replace_decomposition_plan(
         .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    let job = decode_external_job(&row)?;
     tx.commit().await?;
-    row.as_ref().map(decode_external_job).transpose()
+    Ok(Some(job))
 }
 
 pub(super) async fn attach_external_job_request(
@@ -262,16 +316,16 @@ pub(super) async fn attach_external_job_request(
     verifier_request_json: &str,
     now: f64,
 ) -> Result<Option<ExternalVerificationJobRecord>, DataError> {
-    let mut tx = repo.pool.begin_read_write().await?;
     let sql = format!(
         "UPDATE external_verification_jobs
-         SET verifier_request_id = $2,
+         SET verifier_request_id = $2, unconfirmed_since = NULL, unconfirmed_probes = 0,
              verifier_request_json = $3,
              updated_at = $4
          WHERE job_id = $1 AND pending = TRUE
            AND verifier_request_id LIKE 'pending-%' AND verifier_request_json = $3
          RETURNING {SELECT_EXTERNAL_JOB_COLUMNS}"
     );
+    let mut tx = begin_request_update(repo, job_id, verifier_request_id, now).await?;
     let row = sqlx::query(&sql)
         .bind(job_id)
         .bind(verifier_request_id)
@@ -279,8 +333,13 @@ pub(super) async fn attach_external_job_request(
         .bind(now)
         .fetch_optional(&mut *tx)
         .await?;
+    let Some(row) = row else {
+        tx.rollback().await?;
+        return Ok(None);
+    };
+    let job = decode_external_job(&row)?;
     tx.commit().await?;
-    row.as_ref().map(decode_external_job).transpose()
+    Ok(Some(job))
 }
 
 pub(super) async fn get_external_job(
@@ -304,10 +363,11 @@ pub(super) async fn get_external_job(
 pub(super) async fn list_pending_external_jobs(
     repo: &PgRepositories,
     limit: i64,
+    columns: &'static str,
 ) -> Result<Vec<ExternalVerificationJobRecord>, DataError> {
     let mut tx = repo.pool.begin_read_only().await?;
     let sql = format!(
-        "SELECT {SELECT_EXTERNAL_JOB_COLUMNS}
+        "SELECT {columns}
          FROM external_verification_jobs
          WHERE pending = TRUE
          ORDER BY updated_at ASC
@@ -329,7 +389,7 @@ pub(super) async fn touch_external_job(
     let mut tx = repo.pool.begin_read_write().await?;
     sqlx::query(
         "UPDATE external_verification_jobs
-         SET updated_at = $2
+         SET updated_at = $2, unconfirmed_since = NULL, unconfirmed_probes = 0
          WHERE job_id = $1 AND pending = TRUE",
     )
     .bind(job_id)

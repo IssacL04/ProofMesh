@@ -47,7 +47,8 @@ use serde_json::Value;
 use tokio::sync::watch;
 
 use crate::background::{
-    spawn_reclaimer_loop, spawn_verifier_reconciler_loop, BackgroundTasks, HostTelemetry,
+    spawn_reclaimer_loop, spawn_verifier_reconciler_loop, BackgroundTasks, BackgroundWriters,
+    HostTelemetry,
 };
 use crate::config::{runtime_info, tier_file, token_config, HealthExtras, HostConfig};
 
@@ -776,8 +777,16 @@ struct WiredServices {
 
 pub(crate) fn load_mcp_config(config: &HostConfig) -> Result<McpConfig, String> {
     Ok(McpConfig {
+        release_after_submit: config.release_after_submit,
         default_lease_ttl_seconds: config.mcp_lease_ttl.as_secs_f64(),
         max_active_leases_per_member: Some(config.max_active_leases_per_member.unwrap_or(4)),
+        max_active_leases_per_planner: config
+            .max_active_leases_per_planner
+            .unwrap_or(pm_service::mcp::DEFAULT_MAX_ACTIVE_LEASES_PER_PLANNER),
+        lease_preemption_enabled: config.lease_preemption_enabled,
+        lease_preemption_hold_threshold_seconds: config.lease_preemption_hold_threshold_secs as f64,
+        lease_preemption_grace_seconds: config.lease_preemption_grace_secs as f64,
+        lease_preemption_claim_window_seconds: config.lease_preemption_claim_window_secs as f64,
         native_decomposition: false,
         ..McpConfig::default()
     })

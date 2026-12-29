@@ -22,8 +22,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+#[path = "pg_external_verifier_bridge/preemption.rs"]
+mod preemption;
+#[path = "pg_external_verifier_bridge/quota.rs"]
+mod quota;
 #[path = "pg_external_verifier_bridge/runner.rs"]
 mod runner;
+#[path = "pg_external_verifier_bridge/settlement.rs"]
+mod settlement;
 
 const T0: f64 = 1_700_500_000.0;
 
@@ -93,7 +99,9 @@ async fn fixture(max_connections: u32) -> Option<(PgPoolHandle, PgRepositories, 
 struct RecordingTrustedApi {
     enqueued: Arc<Mutex<Vec<VerifierLeanPayload>>>,
     poll_result: Arc<Mutex<TrustedJobStatus>>,
+    reject_enqueue: Arc<AtomicBool>,
     fail_enqueue: Arc<AtomicBool>,
+    lost_ack: Arc<AtomicBool>,
     poll_calls: Arc<AtomicUsize>,
     poll_delay: Duration,
 }
@@ -105,7 +113,9 @@ impl RecordingTrustedApi {
             poll_result: Arc::new(Mutex::new(TrustedJobStatus::Pending {
                 state: "queued".into(),
             })),
+            reject_enqueue: Arc::new(AtomicBool::new(false)),
             fail_enqueue: Arc::new(AtomicBool::new(false)),
+            lost_ack: Arc::new(AtomicBool::new(false)),
             poll_calls: Arc::new(AtomicUsize::new(0)),
             poll_delay: Duration::ZERO,
         }
@@ -146,11 +156,17 @@ impl ExternalVerifierApi for RecordingTrustedApi {
         &self,
         payload: &VerifierLeanPayload,
     ) -> Result<String, DomainError> {
+        if self.reject_enqueue.load(Ordering::SeqCst) {
+            return Err(DomainError::BadRequest("rejected".into()));
+        }
         if self.fail_enqueue.load(Ordering::SeqCst) {
             return Err(DomainError::ServiceUnavailable("verifier down".into()));
         }
         let req_id = payload.request.request_id.clone();
         self.enqueued.lock().unwrap().push(payload.clone());
+        if self.lost_ack.load(Ordering::SeqCst) {
+            return Err(DomainError::ServiceUnavailable("response lost".into()));
+        }
         Ok(req_id)
     }
 
@@ -168,6 +184,9 @@ impl ExternalVerifierApi for RecordingTrustedApi {
         request: &VerifierRequestEnvelope,
     ) -> Result<TrustedJobStatus, DomainError> {
         self.poll_calls.fetch_add(1, Ordering::SeqCst);
+        if self.lost_ack.load(Ordering::SeqCst) {
+            return Err(DomainError::ServiceUnavailable("status unavailable".into()));
+        }
         if !self.poll_delay.is_zero() {
             tokio::time::sleep(self.poll_delay).await;
         }
@@ -193,7 +212,11 @@ struct BridgeRig {
 }
 
 async fn rig() -> Option<BridgeRig> {
-    let (pool, repo, cleanup) = fixture(8).await?;
+    rig_with_connections(8).await
+}
+
+async fn rig_with_connections(max_connections: u32) -> Option<BridgeRig> {
+    let (pool, repo, cleanup) = fixture(max_connections).await?;
     let api = RecordingTrustedApi::new();
     let bridge = Arc::new(ExternalVerifierBridge::new(
         repo.clone(),
@@ -263,6 +286,18 @@ impl BridgeRig {
             )
             .await
             .unwrap()
+    }
+
+    async fn lease_activity(&self, node_id: &str) -> (f64, Option<f64>, f64, f64) {
+        sqlx::query_as(
+            "SELECT n.lease_expires_at, n.initial_activity_deadline_at, s.last_activity_at, s.active_seconds
+             FROM nodes n JOIN contribution_sessions s USING (node_id, lease_epoch)
+             WHERE n.node_id = $1 AND s.outcome = 'ACTIVE'",
+        )
+        .bind(node_id)
+        .fetch_one(self.pool.pool())
+        .await
+        .unwrap()
     }
 
     async fn verify_attempts_used(&self, node_id: &str) -> i32 {
@@ -479,8 +514,9 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
     let stored_old = r.repo.get_external_job(&old_job_id).await.unwrap().unwrap();
     assert!(!stored_old.verifier_request_id.starts_with("pending-"));
 
-    // Dispatching reserved external job extends lease_expires_at to max(current, now+1800) = T0+1805;
-    // after that extended lease expires, Bob:2 claims at T0+1810 -> epoch e2, Ada's session becomes EXPIRED.
+    // Model supersession by a planner before a new lease. Expiry alone
+    // no longer entitles Bob to take the node while a final is pending.
+    supersede(&r, "n1").await;
     let extended_expiry = l1.lease_expires_at.max(T0 + 5.0 + 1800.0);
     let reclaim_now = extended_expiry + 5.0;
     let l2 = r.claim("n1", "Bob:2", "Bob", reclaim_now, 60.0).await;
@@ -490,7 +526,7 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
     let ada_session_before: (String, Option<f64>) = sqlx::query_as(
         "SELECT outcome, ended_at FROM contribution_sessions WHERE node_id = 'n1' AND lease_epoch = $1",
     ).bind(l1.lease_epoch).fetch_one(r.pool.pool()).await.unwrap();
-    assert_eq!(ada_session_before.0, "EXPIRED");
+    assert_eq!(ada_session_before.0, "FORCE_RELEASED");
 
     // External verifier returns verified=true Completed -> bridge reconcile -> commit_and_complete_job.
     r.api.set_completed("passed", true, None);
@@ -531,7 +567,7 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
             .unwrap();
     assert_eq!(receipts, 0);
 
-    // Bob's session is still ACTIVE; Ada's session still EXPIRED (not closed by commit).
+    // Bob's session is still ACTIVE; Ada's session still FORCE_RELEASED (not closed by commit).
     let bob_session: (String, i64) = sqlx::query_as(
         "SELECT outcome, CAST(reported_total_tokens AS BIGINT) FROM contribution_sessions WHERE node_id = 'n1' AND lease_epoch = $1",
     ).bind(l2.lease_epoch).fetch_one(r.pool.pool()).await.unwrap();
@@ -543,7 +579,7 @@ async fn stale_epoch_bridge_receipt_settles_lease_conflict_without_overwriting_n
     .fetch_one(r.pool.pool())
     .await
     .unwrap();
-    assert_eq!(ada_session_after, "EXPIRED");
+    assert_eq!(ada_session_after, "FORCE_RELEASED");
 
     // verifications audit records the LEASE_CONFLICT row with ok=0 and counts_toward_job_outcome=0.
     let verifs: Vec<(i32, i32, Option<String>, i32)> = sqlx::query_as(
@@ -625,13 +661,30 @@ async fn queued_proof(r: &BridgeRig, node: &str) -> (String, f64) {
     (job.job_id, lease.lease_expires_at)
 }
 
-async fn assert_expired_proof(r: &BridgeRig, job_id: &str, deadline: f64) {
+async fn supersede(r: &BridgeRig, node: &str) {
+    use pm_data::PlannerWriteRepository;
+    use pm_domain::{PlannerActor, ResetNodeReplanRequest};
+    r.repo
+        .replan_node(
+            &PlannerActor {
+                role: "admin".into(),
+                member_id: None,
+            },
+            &ResetNodeReplanRequest {
+                node_id: node.into(),
+                now: T0 + 40.,
+            },
+        )
+        .await
+        .unwrap();
+}
+
+async fn assert_proof_after_expiry(r: &BridgeRig, job_id: &str, deadline: f64) {
     let job = r.repo.get_external_job(job_id).await.unwrap().unwrap();
     assert!(!job.pending);
     assert!(job.updated_at >= deadline);
     let result: Value = serde_json::from_str(job.result_json.as_deref().unwrap()).unwrap();
-    assert_eq!(result["execution_class"], "LEASE_CONFLICT");
-    assert_eq!(result["verified"], false);
+    assert_eq!(result["verified"], true);
     let row: (String, Option<String>, String, Option<f64>, i64) = sqlx::query_as(
         "SELECT n.status, n.verified_body, s.outcome, s.ended_at,
                 (SELECT count(*) FROM submission_receipts WHERE node_id = $1)
@@ -642,7 +695,16 @@ async fn assert_expired_proof(r: &BridgeRig, job_id: &str, deadline: f64) {
     .fetch_one(r.pool.pool())
     .await
     .unwrap();
-    assert_eq!(row, ("LEASED".into(), None, "ACTIVE".into(), None, 0));
+    assert_eq!(
+        row,
+        (
+            "VERIFIED".into(),
+            Some("by trivial".into()),
+            "VERIFIED".into(),
+            Some(job.updated_at),
+            1
+        )
+    );
 }
 
 #[tokio::test]
@@ -657,7 +719,7 @@ async fn proof_lease_expires_while_waiting_for_verifier() {
         .await
         .unwrap()
         .unwrap();
-    assert_expired_proof(&r, &job_id, deadline).await;
+    assert_proof_after_expiry(&r, &job_id, deadline).await;
     r.finish().await;
 }
 
@@ -718,7 +780,7 @@ async fn proof_settlement_checks_time_and_renewal_after_node_lock() {
         unlock.expect("proof settlement did not wait for the node lock");
         let job = result.unwrap();
         if !renew {
-            assert_expired_proof(&r, &job_id, deadline).await;
+            assert_proof_after_expiry(&r, &job_id, deadline).await;
             continue;
         }
         assert!(!job.pending);
@@ -1184,9 +1246,23 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
     r.api.fail_enqueue.store(true, Ordering::SeqCst);
     let mut fail_args = mcp_submit_args("n-abort", "Ada:1", "by trivial", None, None);
     fail_args["mode"] = json!("draft");
-    let abort_reply = mcp_call_tool(&service, &ada, "submit_proof", fail_args, T0 + 30.0).await;
-    // ServiceUnavailable with generic text projects to service_unavailable fallback; must be tool error (isError=true), not panic.
-    assert_tool_error_text(&abort_reply);
+    let before = r.lease_activity("n-abort").await;
+    assert_eq!(before, (T0 + 1200., Some(T0 + 1200.), T0, 0.));
+    let probes = r.api.poll_calls.load(Ordering::SeqCst);
+    for elapsed in [30., 300., 1199.] {
+        let reply = mcp_call_tool(
+            &service,
+            &ada,
+            "submit_proof",
+            fail_args.clone(),
+            T0 + elapsed,
+        )
+        .await;
+        assert_tool_error_text(&reply);
+        assert_eq!(r.lease_activity("n-abort").await, before);
+        assert_eq!(r.verify_attempts_used("n-abort").await, 0);
+    }
+    assert_eq!(r.api.poll_calls.load(Ordering::SeqCst), probes + 3);
     r.api.fail_enqueue.store(false, Ordering::SeqCst);
     assert_eq!(
         r.api.enqueue_count(),
@@ -1204,6 +1280,67 @@ async fn mcp_implicit_submission_dedup_retryable_resubmission_budget_and_abort()
         "abort_reserved_external_job rolls back verify_attempts_used"
     );
 
+    let reply = mcp_call_tool(&service, &ada, "submit_proof", fail_args, T0 + 1199.).await;
+    assert_tool_ok_json(&reply);
+    assert_eq!(
+        r.lease_activity("n-abort").await,
+        (T0 + 2999., None, T0 + 1199., 1199.)
+    );
+    assert_eq!(r.verify_attempts_used("n-abort").await, 1);
+
+    r.finish().await;
+}
+
+#[tokio::test]
+async fn lost_ack_credits_only_the_original_live_lease_at_submission_time() {
+    let Some(r) = rig().await else { return };
+    r.task("t").await;
+    r.api.lost_ack.store(true, Ordering::SeqCst);
+    for (node, ttl) in [("live", 120.), ("expired", 40.), ("replaced", 40.)] {
+        r.open_node("t", node).await;
+        r.claim(node, "Ada:1", "Ada", T0, ttl).await;
+        let before = r.lease_activity(node).await;
+        let input = mcp_dispatch_input(
+            node,
+            "by trivial",
+            "Ada:1",
+            "Ada",
+            None,
+            None,
+            false,
+            T0 + 10.,
+        );
+        let error = r.bridge.dispatch_mcp_proof(input).await.unwrap_err();
+        assert!(matches!(error, DomainError::ServiceUnavailable(_)));
+        assert_eq!(r.lease_activity(node).await, before);
+    }
+    supersede(&r, "replaced").await;
+    r.claim("replaced", "Bob:1", "Bob", T0 + 50., 300.).await;
+    let replacement = r.lease_activity("replaced").await;
+    r.api.lost_ack.store(false, Ordering::SeqCst);
+    let jobs = r.repo.list_pending_external_jobs(10).await.unwrap();
+    assert_eq!(jobs.len(), 3);
+    for job in jobs {
+        assert!(job.verifier_request_id.starts_with("pending-"));
+        for elapsed in [60., 90.] {
+            r.bridge
+                .poll_mcp_job(&job.job_id, T0 + elapsed)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let attached = r.repo.get_external_job(&job.job_id).await.unwrap().unwrap();
+        assert!(attached.verifier_request_id.starts_with("pmjob-"));
+    }
+    assert_eq!(
+        r.lease_activity("live").await,
+        (T0 + 1810., None, T0 + 10., 10.)
+    );
+    assert_eq!(
+        r.lease_activity("expired").await,
+        (T0 + 40., Some(T0 + 40.), T0, 0.)
+    );
+    assert_eq!(r.lease_activity("replaced").await, replacement);
     r.finish().await;
 }
 
