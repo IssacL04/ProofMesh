@@ -27,14 +27,14 @@ Goldbach 适配器还有独立的提交条件。主控的[发送保护检查][po
 | --- | --- |
 | Config 预览 | [离线预览][preview]只做匹配，返回 `not_run` 和空裁决。[Config 的交付描述][config]要求主能力并拒绝未知字段。[主控清单解析器][manifest]允许省略主能力，也接受派发证据等级等扩展字段。 |
 | Lean4 规划稿 | [规划稿][plan]输出 `glue`。[胶合组装器][glue]需要交付中的 `glue_proof`、`children` 以及工单中的权威父命题。原样转交会缺少必要字段。 |
-| 725 首个探针 | [Web 默认工单][probe]使用 `explore`，缺少 [Runner 需要的 `runner_v1`][runner]。该工单进入自动验证组装分支时会被[记为跳过且未验证][skip]。 |
-| 725 留出集检查 | [作业示例][job]将 `holdout-check` 能力与探索分组搭配。[适配器调用][run]未传冻结清单，而[实验程序][holdout]要求留出集候选在清单内。原样使用这两个程序时，仅把分组改成 `holdout` 会被拒绝。 |
+| LAMPAS 首个探针 | [Web 默认工单][probe]使用 `explore`，缺少 [Runner 需要的 `runner_v1`][runner]。该工单进入自动验证组装分支时会被[记为跳过且未验证][skip]。 |
+| LAMPAS 留出集检查 | [作业示例][job]将 `holdout-check` 能力与探索分组搭配。[适配器调用][run]未传冻结清单，而[实验程序][holdout]要求留出集候选在清单内。原样使用这两个程序时，仅把分组改成 `holdout` 会被拒绝。 |
 
 ## 更新跨仓版本前的回归检查
 
 1. **比较客户端模板。** [Daemon 版本清单][tpin]与 [Client 集成测试][cpin]均选用主控 `42f7ba38`。Client 在构建时[逐字节比较两份参与者模板][cmp]。该主控的模板与 Client `6d9f0752` 的模板内容不同。更新版本时要同时核对双方的文件。
 2. **测试旧版请求解析。** [适配器 `de7b55a2`][new-field]会发送 `evidence_level`。[旧主控的请求类型][old-guard]没有该字段且拒绝未知字段。已启用项目、授权通过且请求格式正确时，旧版会返回 [400 `invalid_project_json`][old-json]。[4.3.1 的请求类型][new-guard]已接收该字段。可用合成请求分别验证两个版本。
-3. **保留 725 恢复测试。** 主控[仍调用 `delivery_recovery` 测试目标][test]。[锁定版本 `9587e524`][past]包含该文件，后续[提交 `bf587566`][deleted]已移除。升级到 `0be9d1f9` 前，应先将中断恢复、重复投递及摘要冲突的断言迁移到对应测试，再更新主控测试命令。
+3. **保留 LAMPAS 恢复测试。** 主控[仍调用 `delivery_recovery` 测试目标][test]。[锁定版本 `9587e524`][past]包含该文件，后续[提交 `bf587566`][deleted]已移除。升级到 `0be9d1f9` 前，应先将中断恢复、重复投递及摘要冲突的断言迁移到对应测试，再更新主控测试命令。
 
 [version]: https://github.com/ProofMesh-org/ProofMesh/blob/7dedcf8d998d9e9c5207f07263d48955cb9a361e/rust/crates/pm-domain/src/lib.rs#L8-L9
 [pins]: https://github.com/ProofMesh-org/ProofMesh/blob/7dedcf8d998d9e9c5207f07263d48955cb9a361e/tests/cross_repo/workbenches-v1.json#L16-L82
@@ -67,9 +67,9 @@ Goldbach 适配器还有独立的提交条件。主控的[发送保护检查][po
 [probe]: https://github.com/ProofMesh-org/proofmesh-web/blob/c53113b47986385c651f0245ad5244266023d9db/src/features/research/parityLab.ts#L31-L62
 [runner]: https://github.com/ProofMesh-org/ProofMesh/blob/7dedcf8d998d9e9c5207f07263d48955cb9a361e/rust/crates/pm-service/src/verifier/lanes/runner.rs#L98-L124
 [skip]: https://github.com/ProofMesh-org/ProofMesh/blob/7dedcf8d998d9e9c5207f07263d48955cb9a361e/rust/crates/pm-service/src/verifier/reconciler/delivery.rs#L245-L267
-[job]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/blob/0be9d1f9c51ee7504c1713f189e3202ce5b214cd/contracts/runner-v1/examples/parity725-job.json#L11-L25
-[run]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/blob/0be9d1f9c51ee7504c1713f189e3202ce5b214cd/contracts/runner-v1/adapter.py#L2223-L2235
-[holdout]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/blob/0be9d1f9c51ee7504c1713f189e3202ce5b214cd/rust/crates/pm-parity-lab/src/calibration.rs#L220-L238
+[job]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/blob/0be9d1f9c51ee7504c1713f189e3202ce5b214cd/contracts/runner-v1/examples/parity725-job.json#L11-L25
+[run]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/blob/0be9d1f9c51ee7504c1713f189e3202ce5b214cd/contracts/runner-v1/adapter.py#L2223-L2235
+[holdout]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/blob/0be9d1f9c51ee7504c1713f189e3202ce5b214cd/rust/crates/pm-parity-lab/src/calibration.rs#L220-L238
 [test]: https://github.com/ProofMesh-org/ProofMesh/blob/7dedcf8d998d9e9c5207f07263d48955cb9a361e/scripts/e2e_project_workbenches.py#L414-L431
-[past]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/blob/9587e52432dc75e4ddee1aa32511c02b02acdc8c/rust/crates/pm-parity-daemon/tests/delivery_recovery.rs#L232-L236
-[deleted]: https://github.com/ProofMesh-org/ProofMesh-Bench-725/commit/bf587566aaf5e8f6d7775bac0b73388ff05878fe
+[past]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/blob/9587e52432dc75e4ddee1aa32511c02b02acdc8c/rust/crates/pm-parity-daemon/tests/delivery_recovery.rs#L232-L236
+[deleted]: https://github.com/ProofMesh-org/ProofMesh-Bench-LAMPAS/commit/bf587566aaf5e8f6d7775bac0b73388ff05878fe

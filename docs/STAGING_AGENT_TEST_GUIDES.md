@@ -34,7 +34,7 @@
 | **Agent C** | 项目维护者（`maintainer` / Planner） | 具名 `maintainer` 账号 + `pmt_` PAT | 建公/私项目、绑研究台、发多源工单、非作者审稿、写知识库、传统任务/MCP、**防提权 Admin** |
 | **Agent D** | 平台管理员（`admin`） | 具名 `admin` 账号（或 Host Token） | `/api/admin/overview` 脱敏、成员升降级与旧 PAT 立即失效、公告/设置/维护模式、退役路由清零 |
 | **Agent E** | 独立验证节点运维（`ProofMesh-Verifier`） | 本地/测试机 + `host`/`worker` Token | `pm-verifier-server` + `pm-worker --service`、非 loopback 护栏、真 Lean 4.36.0 签名回执、优雅退出 |
-| **Agent F** | 外部研究台 / 适配器（`Bench-725` / `Bench-Lean4` / `Adapter-Goldbach`） | `pmt_` PAT（`maintainer`/`member`） | 零主库直连纯 HTTP 接入、多源 work 扇出/归并、知识条目回写、跨站密钥隔离与重启幂等 |
+| **Agent F** | 外部研究台 / 适配器（`Bench-LAMPAS` / `Bench-Lean4` / `Adapter-Goldbach`） | `pmt_` PAT（`maintainer`/`member`） | 零主库直连纯 HTTP 接入、多源 work 扇出/归并、知识条目回写、跨站密钥隔离与重启幂等 |
 
 ---
 
@@ -281,7 +281,7 @@ E4. 密钥轮换不可篡改 + 优雅退出 + 主仓线级兼容：
 
 ---
 
-## Agent F：外部研究台 / 适配器对接（`Bench-725` / `Bench-Lean4` / `Adapter-Goldbach`）测试说明
+## Agent F：外部研究台 / 适配器对接（`Bench-LAMPAS` / `Bench-Lean4` / `Adapter-Goldbach`）测试说明
 
 > **适用对象**：验证 v4「薄平台 + 热插拔研究台/适配器」边界是否真正打通，严守**零主库 PostgreSQL 直连**红线。
 
@@ -297,7 +297,7 @@ F1. 零主库直连契约校验：
   - 全程不配置、不连接 PROOFMESH_DATABASE_URL；仅通过 HTTPS + Bearer $PROOFMESH_ADAPTER_PAT 访问 /api/v4/projects/*。
   - 核对研究台 manifest（bench-725.json / bench-lean4.json）通过 `cargo run --locked --manifest-path rust/Cargo.toml -p pm-tools --bin check-bench-manifest` 校验无报错。
 
-F2. 研究台端到端薄桥接闭环（适用 Bench-725 / Bench-Lean4）：
+F2. 研究台端到端薄桥接闭环（适用 Bench-LAMPAS / Bench-Lean4）：
   - GET /api/v4/projects/{PROJECT_ID} 读取项目及绑定研究台清单 -> 200。
   - 拉取开放工单列表 GET /api/v4/projects/{PROJECT_ID}/work（验证游标分页 next_after）。
   - 认领 1 张测试工单 -> 本地模拟/执行研究台产物 -> 提交交付（POST .../deliveries，附摘要与证据字段）-> 读取交付详情确认 review_status=="pending"。

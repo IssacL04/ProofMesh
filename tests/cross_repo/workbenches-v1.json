@@ -14,7 +14,7 @@
     "workers": 8
   },
   "bench_725": {
-    "repo": "ProofMesh-org/ProofMesh-Bench-725",
+    "repo": "ProofMesh-org/ProofMesh-Bench-LAMPAS",
     "commit": "9587e52432dc75e4ddee1aa32511c02b02acdc8c",
     "bench_id": "parity-725",
     "manifest_version": "0.1.0",

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 const here = name => new URL(name, import.meta.url);
 const read = name => readFileSync(here(name), 'utf8').replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n');
 const data = JSON.parse(read('services.json'));
-const projects = 'host web client daemon verifier adapter bench725 config lean4 dashboard'.split(' ');
+const projects = 'host web client daemon verifier adapter lampas config lean4 dashboard'.split(' ');
 assert.equal(data.schema_version, 1);
 assert.deepEqual(data.repositories.map(r => r.id).sort(), projects.sort());
 assert.ok(data.repositories.every(r => r.visibility === 'public'));
