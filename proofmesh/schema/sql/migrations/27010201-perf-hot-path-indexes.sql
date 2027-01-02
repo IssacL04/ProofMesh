@@ -31,12 +31,15 @@ LANGUAGE SQL IMMUTABLE AS $$
     END;
 $$;
 
-CREATE INDEX IF NOT EXISTS contrib_active_agent_member
-    ON contribution_sessions (agent_id, member_key, session_id)
+-- Index only active sessions by session_id (BIGINT) rather than raw agent_id,
+-- because historical agent_id suffixes can exceed PostgreSQL's 8191-byte B-tree
+-- entry limit (verified by pg_migration_integration::postgres_schema_migrations_contract).
+CREATE INDEX IF NOT EXISTS contrib_active_session
+    ON contribution_sessions (session_id)
     WHERE outcome = 'ACTIVE';
 
 CREATE INDEX IF NOT EXISTS contrib_active_member_session
-    ON contribution_sessions (member_key, session_id)
+    ON contribution_sessions (left(member_key, 128), session_id)
     WHERE outcome = 'ACTIVE';
 
 CREATE INDEX IF NOT EXISTS replan_proposals_pending_target
