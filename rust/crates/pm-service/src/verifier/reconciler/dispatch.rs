@@ -295,11 +295,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                 obj.insert("modules_summary".into(), json!(packaged.modules_summary));
             }
 
-            let zst_bytes = encode_pmev_zst(&PmevZstEnvelope::Dag {
+            let zst_bytes = encode_pmev_zst_async(PmevZstEnvelope::Dag {
                 dag_payload: dag_payload.clone(),
                 commit_proof_body: None,
                 commit_helpers: None,
-            })?;
+            })
+            .await?;
             let meta = json!({
                 "is_multifile": true,
                 "is_large_job": true,
@@ -439,11 +440,12 @@ impl<R: ExternalVerifierRepository> ExternalVerifierRuntime for ExternalVerifier
                             );
                         }
                     }
-                    let zst_bytes = encode_pmev_zst(&PmevZstEnvelope::SingleFile {
+                    let zst_bytes = encode_pmev_zst_async(PmevZstEnvelope::SingleFile {
                         lean_payload: lean_payload.clone(),
                         commit_proof_body: (!is_draft).then(|| input.proof_body.clone()),
                         commit_helpers: (!is_draft).then(|| input.helpers.clone()),
-                    })?;
+                    })
+                    .await?;
                     let meta = json!({
                         "is_multifile": false,
                         "is_large_job": is_large,

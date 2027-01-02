@@ -125,34 +125,45 @@ async fn read_bounded_request_body(
         return Ok(out);
     }
 
-    let mut compressed_seen = 0usize;
-    let mut decoder = GzDecoder::new(BoundedVecWriter::new(max_decoded_bytes));
+    let mut compressed = Vec::new();
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(|_| BodyReadError::InvalidEncoding)?;
         if let Ok(data) = frame.into_data() {
-            compressed_seen = compressed_seen.saturating_add(data.len());
-            if compressed_seen > max_compressed_bytes {
+            if compressed.len().saturating_add(data.len()) > max_compressed_bytes {
                 return Err(BodyReadError::TooLarge);
             }
-            if decoder.write_all(&data).is_err() {
-                return if decoder.get_ref().overflowed {
-                    Err(BodyReadError::TooLarge)
-                } else {
-                    Err(BodyReadError::InvalidEncoding)
-                };
-            }
+            compressed.extend_from_slice(&data);
         }
     }
-    if decoder.try_finish().is_err() {
-        return if decoder.get_ref().overflowed {
-            Err(BodyReadError::TooLarge)
-        } else {
-            Err(BodyReadError::InvalidEncoding)
-        };
-    }
-    match decoder.finish() {
-        Ok(writer) => Ok(writer.buf),
-        Err(_) => Err(BodyReadError::InvalidEncoding),
+    let compressed_len = compressed.len();
+    let decode = move || -> Result<Vec<u8>, BodyReadError> {
+        let mut decoder = GzDecoder::new(BoundedVecWriter::new(max_decoded_bytes));
+        if decoder.write_all(&compressed).is_err() {
+            return if decoder.get_ref().overflowed {
+                Err(BodyReadError::TooLarge)
+            } else {
+                Err(BodyReadError::InvalidEncoding)
+            };
+        }
+        if decoder.try_finish().is_err() {
+            return if decoder.get_ref().overflowed {
+                Err(BodyReadError::TooLarge)
+            } else {
+                Err(BodyReadError::InvalidEncoding)
+            };
+        }
+        match decoder.finish() {
+            Ok(writer) => Ok(writer.buf),
+            Err(_) => Err(BodyReadError::InvalidEncoding),
+        }
+    };
+    const GZIP_SPAWN_BLOCKING_THRESHOLD: usize = 16 * 1024;
+    if compressed_len >= GZIP_SPAWN_BLOCKING_THRESHOLD {
+        tokio::task::spawn_blocking(decode)
+            .await
+            .map_err(|_| BodyReadError::InvalidEncoding)?
+    } else {
+        decode()
     }
 }
 

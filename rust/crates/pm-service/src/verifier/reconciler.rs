@@ -76,6 +76,14 @@ pub(crate) fn encode_pmev_zst(envelope: &PmevZstEnvelope) -> Result<Vec<u8>, Dom
         .map_err(|e| DomainError::Internal(format!("compress PMEV zst payload: {e}")))
 }
 
+pub(crate) async fn encode_pmev_zst_async(
+    envelope: PmevZstEnvelope,
+) -> Result<Vec<u8>, DomainError> {
+    tokio::task::spawn_blocking(move || encode_pmev_zst(&envelope))
+        .await
+        .map_err(|e| DomainError::Internal(format!("PMEV zst encode task failed: {e}")))?
+}
+
 pub(crate) fn decode_pmev_zst(compressed: &[u8]) -> Result<PmevZstEnvelope, DomainError> {
     let decoder = zstd::Decoder::new(std::io::Cursor::new(compressed))
         .map_err(|e| DomainError::Internal(format!("init PMEV zst decoder: {e}")))?;
@@ -91,6 +99,14 @@ pub(crate) fn decode_pmev_zst(compressed: &[u8]) -> Result<PmevZstEnvelope, Doma
     }
     serde_json::from_slice(&out)
         .map_err(|e| DomainError::Internal(format!("parse PMEV zst payload: {e}")))
+}
+
+pub(crate) async fn decode_pmev_zst_async(
+    compressed: Vec<u8>,
+) -> Result<PmevZstEnvelope, DomainError> {
+    tokio::task::spawn_blocking(move || decode_pmev_zst(&compressed))
+        .await
+        .map_err(|e| DomainError::Internal(format!("PMEV zst decode task failed: {e}")))?
 }
 
 // Allow the verifier HTTP call (15s timeout) to finish before crash recovery.

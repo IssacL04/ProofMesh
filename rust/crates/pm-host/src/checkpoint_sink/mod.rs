@@ -14,10 +14,8 @@ mod tests;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::sync::{atomic::AtomicU64, mpsc};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
 
 use crate::config::observability::ObservabilityConfig;
 use pm_domain::checkpoint::{redact_checkpoint_text, CHECKPOINT_TARGET};
@@ -76,6 +74,57 @@ impl SinkWriter {
     }
 }
 
+const WRITER_QUEUE_CAPACITY: usize = 1024;
+
+struct WriterChannel {
+    tx: Mutex<Option<mpsc::SyncSender<String>>>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+    dropped: AtomicU64,
+}
+
+impl Drop for WriterChannel {
+    fn drop(&mut self) {
+        self.drain();
+    }
+}
+
+impl WriterChannel {
+    fn spawn(mut writer: SinkWriter) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<String>(WRITER_QUEUE_CAPACITY);
+        let handle = std::thread::Builder::new()
+            .name("pm-checkpoint-writer".into())
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    writer.write_line(&line);
+                }
+            })?;
+        Ok(Self {
+            tx: Mutex::new(Some(tx)),
+            worker: Mutex::new(Some(handle)),
+            dropped: AtomicU64::new(0),
+        })
+    }
+
+    fn enqueue(&self, line: String) {
+        let guard = self.tx.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = guard.as_ref() {
+            if tx.try_send(line).is_err() {
+                let count = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                if count == 1 || count.is_multiple_of(1000) {
+                    eprintln!("pm_checkpoint diagnostic_queue_dropped count={count}");
+                }
+            }
+        }
+    }
+
+    fn drain(&self) {
+        self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
+        if let Some(handle) = self.worker.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[cfg(unix)]
 const ARCHIVE_QUEUE_CAPACITY: usize = 1024;
 
@@ -110,7 +159,7 @@ impl ArchiveChannel {
 pub struct CheckpointLayer {
     enabled: Arc<AtomicBool>,
     slow_ms: f64,
-    writer: Option<Mutex<SinkWriter>>,
+    writer_channel: Option<Arc<WriterChannel>>,
     #[cfg(unix)]
     archive: Option<Arc<Mutex<pm_host::archive::Archive>>>,
     #[cfg(unix)]
@@ -119,8 +168,8 @@ pub struct CheckpointLayer {
 
 impl CheckpointLayer {
     pub fn from_config(config: &CheckpointSinkConfig) -> io::Result<Self> {
-        let writer = if config.enabled {
-            match &config.path {
+        let writer_channel = if config.enabled {
+            let writer = match &config.path {
                 Some(path) => {
                     if let Some(parent) = path.parent() {
                         if !parent.as_os_str().is_empty() {
@@ -137,9 +186,10 @@ impl CheckpointLayer {
                     SinkWriter::File(opts.open(path)?)
                 }
                 None => SinkWriter::Stderr,
-            }
+            };
+            Some(Arc::new(WriterChannel::spawn(writer)?))
         } else {
-            SinkWriter::Stderr
+            None
         };
         #[cfg(unix)]
         let (archive, archive_channel) = if let Some(dir) = &config.archive_dir {
@@ -185,7 +235,7 @@ impl CheckpointLayer {
                 config.enabled || config.archive_dir.is_some(),
             )),
             slow_ms: config.slow_ms,
-            writer: config.enabled.then(|| Mutex::new(writer)),
+            writer_channel,
             #[cfg(unix)]
             archive,
             #[cfg(unix)]

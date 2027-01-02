@@ -122,12 +122,16 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
             if !switcher {
                 add_reward_quotes(&state, &auth, &mut tasks, now).await;
             }
-            state.traffic.apply(
-                request.method(),
+            let response = catalog_response(
+                tasks,
                 &auth,
-                Query::TASKS,
-                catalog_response(&tasks, &auth, &request),
+                request.uri().path_and_query().map(|p| p.as_str()),
+                request.headers(),
             )
+            .await;
+            state
+                .traffic
+                .apply(request.method(), &auth, Query::TASKS, response)
         }
         Err(error) => ApiError::from(error).into_response(),
     }
@@ -135,13 +139,16 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
 
 // Include the decoded identity and the entire request target, even for identical
 // or empty pages. Serialize the body once and keep the private prefix off the wire.
-fn catalog_response(
-    payload: &serde_json::Value,
+// Offload large catalogue payloads to a blocking thread so multi-MiB JSON
+// serialization and weak ETag hashing do not stall Tokio workers.
+async fn catalog_response(
+    payload: serde_json::Value,
     auth: &pm_service::auth::AuthContext,
-    request: &Request,
+    path_and_query: Option<&str>,
+    headers: &axum::http::HeaderMap,
 ) -> Response {
     let scope = serde_json::json!([
-        request.uri().path_and_query().map(|p| p.as_str()),
+        path_and_query,
         auth.member_id,
         auth.roles,
         auth.primary_role,
@@ -150,13 +157,31 @@ fn catalog_response(
         auth.trusted_verifier,
         auth.instance_enabled
     ]);
-    let mut bytes = scope.to_string().into_bytes();
-    let start = bytes.len();
-    if serde_json::to_writer(&mut bytes, payload).is_err() {
+    let offload = payload.as_array().is_some_and(|rows| rows.len() >= 32)
+        || payload
+            .get("tasks")
+            .or_else(|| payload.get("items"))
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|rows| rows.len() >= 32);
+    let encode = move || -> Result<(Vec<u8>, usize, String), ()> {
+        let mut bytes = scope.to_string().into_bytes();
+        let start = bytes.len();
+        serde_json::to_writer(&mut bytes, &payload).map_err(|_| ())?;
+        let etag = crate::weak_etag(&bytes);
+        Ok((bytes, start, etag))
+    };
+    let encoded = if offload {
+        match tokio::task::spawn_blocking(encode).await {
+            Ok(res) => res,
+            Err(_) => Err(()),
+        }
+    } else {
+        encode()
+    };
+    let Ok((bytes, start, etag)) = encoded else {
         return ApiError::internal("serialize_payload").into_response();
-    }
-    let etag = crate::weak_etag(&bytes);
-    if super::etag_matches_headers(request.headers(), &etag) {
+    };
+    if super::etag_matches_headers(headers, &etag) {
         return super::not_modified(&etag);
     }
     let mut response = super::json_bytes(axum::body::Bytes::from(bytes).slice(start..));
