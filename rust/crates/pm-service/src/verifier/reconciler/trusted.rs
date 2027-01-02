@@ -375,7 +375,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                                 )
                                 .await;
                         };
-                        let decoded = match decode_pmev_zst(zst_bytes) {
+                        let decoded = match decode_pmev_zst_async(zst_bytes.clone()).await {
                             Ok(env) => env,
                             Err(err) => {
                                 tracing::error!(
