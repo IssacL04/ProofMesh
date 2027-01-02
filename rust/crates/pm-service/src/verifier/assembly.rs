@@ -15,6 +15,7 @@
 mod glue;
 mod leaf;
 mod merge;
+pub(crate) use merge::compatible_for_promotion;
 pub mod multi_file;
 pub mod pmev_dag;
 mod v4_glue;
@@ -38,7 +39,9 @@ pub(in crate::verifier) use glue::semantic_probe_enabled;
 pub use leaf::assemble_leaf_obligation;
 pub use leaf::assemble_leaf_obligation_for_channel;
 pub(super) use leaf::assemble_refutation_obligation;
-pub use merge::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
+pub use merge::{
+    assemble_closure, assemble_task, can_promote_single_file_assembly_error, MERGED_PROOF_TOO_LARGE,
+};
 pub use pmev_dag::{package_pmev_dag_modules, PackagedPmevDag};
 pub use v4_glue::assemble_v4_glue_delivery;
 pub(super) use v4_leaf::assemble_frozen_leaf;

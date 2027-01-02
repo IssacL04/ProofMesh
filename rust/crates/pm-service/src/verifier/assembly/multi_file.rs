@@ -136,7 +136,9 @@ pub struct ValidatedTopology {
     pub root_statement: String,
 }
 
-fn check_no_reserved_package_import(imports: &BTreeSet<String>) -> Result<(), DomainError> {
+pub(super) fn check_no_reserved_package_import(
+    imports: &BTreeSet<String>,
+) -> Result<(), DomainError> {
     for name in imports {
         let top = name.split('.').next().unwrap_or("");
         if top.eq_ignore_ascii_case(TASK_PACKAGE_NAME) {

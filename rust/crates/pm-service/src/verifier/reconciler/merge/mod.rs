@@ -1,8 +1,12 @@
 mod closure;
+mod fallback;
 
 use self::closure::{closure_client, poll_closure, setting, ClosureStatus};
+use self::fallback::{is_kernel_memory_rejection, MULTI_FILE_RESOURCE_FALLBACK_ATTEMPTS};
 use super::*;
-use crate::verifier::assembly::{assemble_closure, assemble_task, MERGED_PROOF_TOO_LARGE};
+use crate::verifier::assembly::{
+    assemble_closure, assemble_task, can_promote_single_file_assembly_error, MERGED_PROOF_TOO_LARGE,
+};
 use pm_data::MergeTaskRepository;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,6 +34,30 @@ fn merge_retry_backoff(attempt: u64) -> Duration {
 }
 
 impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
+    async fn defer_resource(
+        &self,
+        task: &pm_data::MergeTask,
+        generation: &str,
+        attempt: u64,
+        fixed_now: Option<f64>,
+        threshold: i32,
+    ) -> Result<MergeSweep, DomainError> {
+        let now = fixed_now.unwrap_or_else(now_epoch_seconds);
+        let compatible = crate::verifier::assembly::compatible_for_promotion(task, false);
+        self.repo
+            .defer_merge_resource(
+                task,
+                generation,
+                attempt,
+                now + merge_retry_backoff(attempt).as_secs_f64(),
+                now,
+                compatible.then_some(threshold),
+            )
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(MergeSweep::Idle)
+    }
+
     async fn schedule_merge_retry(
         &self,
         task_id: &str,
@@ -93,17 +121,25 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
         };
         let module = match assemble_task(&task) {
             Ok(module) => module,
-            Err(error) if error.to_string() == MERGED_PROOF_TOO_LARGE => {
+            Err(error) if can_promote_single_file_assembly_error(&task, &error) => {
+                let reason = (error.to_string() != MERGED_PROOF_TOO_LARGE).then(|| format!(
+                    "Single-file recovery: {error}. Rewrite the fragment without file-local declarations and retry."
+                ));
                 let promoted = self
                     .repo
-                    .promote_task_to_multi_file(&task.task_id, task.merge_version)
+                    .promote_task_to_multi_file(
+                        &task.task_id,
+                        task.merge_version,
+                        reason.as_deref(),
+                    )
                     .await
                     .map_err(DataError::into_domain)?;
                 tracing::info!(
                     task_id = %task.task_id,
                     merge_version = task.merge_version,
                     promoted,
-                    "whole-task assembled source exceeded 2 MiB; evaluated multi_file promotion"
+                    %error,
+                    "single-file merge assembly requires multi-file isolation; evaluated multi_file promotion"
                 );
                 return Ok(MergeSweep::Idle);
             }
@@ -239,7 +275,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     Err(error) if is_same_host_plan_size_rejection(&error) => {
                         let promoted = self
                             .repo
-                            .promote_task_to_multi_file(&task.task_id, task.merge_version)
+                            .promote_task_to_multi_file(&task.task_id, task.merge_version, None)
                             .await
                             .map_err(DataError::into_domain)?;
                         tracing::info!(
@@ -304,6 +340,11 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 ref receipt_json,
                 ..
             }) if outcome == "failed" && class == "proof_rejected" => {
+                if is_kernel_memory_rejection(receipt_json) {
+                    return self
+                        .defer_resource(&task, &generation, attempt, fixed_now, 1)
+                        .await;
+                }
                 let detail = receipt_json
                     .get("detail")
                     .and_then(serde_json::Value::as_str)
@@ -330,6 +371,19 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     } => (outcome, failure_class),
                     _ => ("exhausted".into(), None),
                 };
+                if outcome == "infra_fault"
+                    && matches!(failure_class.as_deref(), Some("resource_limit" | "timeout"))
+                {
+                    return self
+                        .defer_resource(
+                            &task,
+                            &generation,
+                            attempt,
+                            fixed_now,
+                            MULTI_FILE_RESOURCE_FALLBACK_ATTEMPTS,
+                        )
+                        .await;
+                }
                 self.schedule_merge_retry(
                     &task.task_id,
                     &generation,

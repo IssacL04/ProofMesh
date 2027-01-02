@@ -158,12 +158,13 @@ pub trait MergeTaskRepository: Send + Sync {
         task: &MergeTask,
         result: Result<(&str, &str), &str>,
     ) -> Result<bool, DataError>;
-    /// Automatically promote an oversized task from `single_file` to `multi_file`
-    /// unless it requires single-file recovery, in which case fail the merge.
+    /// Promote on size or a single-file scope error. Keep the reason for recovery
+    /// generations that cannot change merge mode.
     async fn promote_task_to_multi_file(
         &self,
         _task_id: &str,
         _merge_version: i32,
+        _scope_error: Option<&str>,
     ) -> Result<bool, DataError> {
         Ok(false)
     }
@@ -181,6 +182,16 @@ pub trait MergeTaskRepository: Send + Sync {
         next_attempt: u64,
         retry_at: f64,
         now: f64,
+    ) -> Result<(), DataError>;
+    /// Advance the request and its resource streak exactly once. None disables promotion.
+    async fn defer_merge_resource(
+        &self,
+        task: &MergeTask,
+        generation: &str,
+        attempt: u64,
+        retry_at: f64,
+        now: f64,
+        promote_after: Option<i32>,
     ) -> Result<(), DataError>;
     async fn clear_merge_retry(&self, task_id: &str) -> Result<(), DataError>;
 }
@@ -214,8 +225,10 @@ impl MergeTaskRepository for PgRepositories {
         &self,
         task_id: &str,
         merge_version: i32,
+        scope_error: Option<&str>,
     ) -> Result<bool, DataError> {
-        PgRepositories::promote_task_to_multi_file(self, task_id, merge_version).await
+        self.promote_after_assembly(task_id, merge_version, scope_error)
+            .await
     }
 
     async fn prepare_merge_retry(
@@ -246,6 +259,19 @@ impl MergeTaskRepository for PgRepositories {
             now,
         )
         .await
+    }
+
+    async fn defer_merge_resource(
+        &self,
+        task: &MergeTask,
+        generation: &str,
+        attempt: u64,
+        retry_at: f64,
+        now: f64,
+        promote_after: Option<i32>,
+    ) -> Result<(), DataError> {
+        self.record_resource_failure(task, generation, attempt, retry_at, now, promote_after)
+            .await
     }
 
     async fn clear_merge_retry(&self, task_id: &str) -> Result<(), DataError> {

@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 #[derive(Clone, Default)]
 struct MemMergeRepo {
+    resource: Arc<Mutex<HashMap<String, i32>>>,
     task: Arc<Mutex<Option<MergeTask>>>,
     retries: Arc<Mutex<HashMap<String, MergeRetryRecord>>>,
     finished: Arc<Mutex<Vec<(String, bool)>>>,
@@ -80,6 +81,9 @@ impl MergeTaskRepository for MemMergeRepo {
         let mut retries = self.retries.lock().unwrap();
         if let Some(existing) = retries.get_mut(task_id) {
             if existing.generation == generation && existing.attempt == attempt {
+                if next_attempt != attempt {
+                    self.resource.lock().unwrap().remove(generation);
+                }
                 existing.attempt = next_attempt;
                 existing.retry_at = retry_at;
                 existing.updated_at = now;
@@ -88,6 +92,31 @@ impl MergeTaskRepository for MemMergeRepo {
         Ok(())
     }
 
+    async fn defer_merge_resource(
+        &self,
+        task: &MergeTask,
+        generation: &str,
+        attempt: u64,
+        retry_at: f64,
+        now: f64,
+        promote_after: Option<i32>,
+    ) -> Result<(), DataError> {
+        let count = {
+            let mut counters = self.resource.lock().unwrap();
+            let n = counters.entry(generation.into()).or_default();
+            *n += 1;
+            *n
+        };
+        if promote_after.is_some_and(|limit| count >= limit) {
+            self.promote_task_to_multi_file(&task.task_id, task.merge_version, None)
+                .await?;
+        } else if let Some(row) = self.retries.lock().unwrap().get_mut(&task.task_id) {
+            row.attempt = attempt + 1;
+            row.retry_at = retry_at;
+            row.updated_at = now;
+        }
+        Ok(())
+    }
     async fn clear_merge_retry(&self, task_id: &str) -> Result<(), DataError> {
         self.retries.lock().unwrap().remove(task_id);
         Ok(())
@@ -97,6 +126,7 @@ impl MergeTaskRepository for MemMergeRepo {
         &self,
         task_id: &str,
         merge_version: i32,
+        _scope_error: Option<&str>,
     ) -> Result<bool, DataError> {
         self.promoted
             .lock()
@@ -354,3 +384,6 @@ async fn deterministic_oversized_same_host_enqueue_promotes_to_multi_file() {
     assert!(repo.retries.lock().unwrap().is_empty());
     assert!(repo.task.lock().unwrap().is_none());
 }
+
+#[path = "fallback_tests.rs"]
+mod fallback_tests;

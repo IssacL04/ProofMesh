@@ -3,11 +3,12 @@
 
 mod closure;
 mod single_file;
+pub(crate) use single_file::compatible_for_promotion;
 #[cfg(test)]
 mod tests;
 
 pub use closure::assemble_closure;
-pub use single_file::assemble_task;
+pub use single_file::{assemble_task, can_promote_single_file_assembly_error};
 
 use super::*;
 use pm_data::{MergeNode, MergeTask};

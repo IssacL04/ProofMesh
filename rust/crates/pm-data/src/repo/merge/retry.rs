@@ -54,7 +54,7 @@ impl PgRepositories {
              VALUES($1, $2, 1, $3, $3) \
              ON CONFLICT (task_id) DO UPDATE \
                  SET generation = EXCLUDED.generation, \
-                     attempt = 1, \
+                     attempt = 1, resource_streak = 0, \
                      retry_at = EXCLUDED.retry_at, \
                      updated_at = EXCLUDED.updated_at",
         )
@@ -86,7 +86,7 @@ impl PgRepositories {
         lock_task_merge_retry(&mut tx, task_id).await?;
         sqlx::query(
             "UPDATE task_merge_retries \
-             SET attempt = $4, retry_at = $5, updated_at = $6 \
+             SET resource_streak = CASE WHEN $4 = $3 THEN resource_streak ELSE 0 END, attempt = $4, retry_at = $5, updated_at = $6 \
              WHERE task_id = $1 AND generation = $2 AND attempt = $3",
         )
         .bind(task_id)
