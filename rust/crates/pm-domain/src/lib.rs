@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 /// ProofMesh Host compatibility version.
-pub const HOST_VERSION: &str = "4.9.0";
+pub const HOST_VERSION: &str = "4.9.1";
 
 /// Canonical Points proof target key.
 ///
