@@ -9,10 +9,78 @@ use std::time::{Duration, Instant};
 
 pub const SCORING_MODE_KEY: &str = "scoring_mode";
 const SCORING_MODE_CACHE_TTL: Duration = Duration::from_secs(5);
-const READ_QUOTE_CACHE_TTL: Duration = Duration::from_secs(30);
+/// Short-TTL display-hint cache for read-only reward quotes (`!lease_confirmed`).
+/// Never populated by `lease_confirmed` claim calls, and always re-validated
+/// against both payload eligibility and quote `expires_at > now` on lookup.
+const READ_QUOTE_CACHE_TTL: Duration = Duration::from_secs(15);
 const MAX_READ_QUOTE_CACHE_ENTRIES: usize = 8_192;
 
 type ReadQuoteCacheKey = (String, String, String, bool);
+
+#[derive(Debug, Clone)]
+struct CachedReadQuote {
+    stored_at: Instant,
+    expires_at_epoch: f64,
+    quote: Value,
+}
+
+pub(crate) fn parse_rfc3339_epoch(raw: &str) -> Option<f64> {
+    let b = raw.as_bytes();
+    if b.len() < 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || !matches!(b[10], b'T' | b't')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = raw.get(0..4)?.parse().ok()?;
+    let month: u32 = raw.get(5..7)?.parse().ok()?;
+    let day: u32 = raw.get(8..10)?.parse().ok()?;
+    let hour: i64 = raw.get(11..13)?.parse().ok()?;
+    let min: i64 = raw.get(14..16)?.parse().ok()?;
+    let sec: i64 = raw.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let mut rest = &b[19..];
+    let mut frac = 0.0_f64;
+    if rest.first() == Some(&b'.') {
+        let mut digits = 0usize;
+        while digits + 1 < rest.len() && rest[1 + digits].is_ascii_digit() {
+            digits += 1;
+        }
+        if digits == 0 {
+            return None;
+        }
+        let frac_val: f64 = std::str::from_utf8(&rest[1..=digits]).ok()?.parse().ok()?;
+        frac = frac_val / 10_f64.powi(digits as i32);
+        rest = &rest[1 + digits..];
+    }
+    let tz_offset_secs: i64 = if rest.len() == 1 && matches!(rest[0], b'Z' | b'z') {
+        0
+    } else if rest.len() == 6 && matches!(rest[0], b'+' | b'-') && rest[3] == b':' {
+        let sign = if rest[0] == b'+' { 1 } else { -1 };
+        let tz_h: i64 = std::str::from_utf8(&rest[1..3]).ok()?.parse().ok()?;
+        let tz_m: i64 = std::str::from_utf8(&rest[4..6]).ok()?.parse().ok()?;
+        if tz_h > 23 || tz_m > 59 {
+            return None;
+        }
+        sign * (tz_h * 3600 + tz_m * 60)
+    } else {
+        return None;
+    };
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + u64::from(day) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let secs = days * 86_400 + hour * 3_600 + min * 60 + sec - tz_offset_secs;
+    Some(secs as f64 + frac)
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -129,7 +197,7 @@ pub struct PointsRuntime {
     client: Option<PointsServiceClient>,
     pmev_token: Option<String>,
     mode_cache: Mutex<Option<(Instant, ScoringMode)>>,
-    read_quote_cache: Mutex<HashMap<ReadQuoteCacheKey, (Instant, Value)>>,
+    read_quote_cache: Mutex<HashMap<ReadQuoteCacheKey, CachedReadQuote>>,
 }
 
 impl std::fmt::Debug for PointsRuntime {
@@ -245,14 +313,17 @@ impl PointsRuntime {
         Ok(setting)
     }
 
-    /// Look up a cached read-only public reward quote (quotes are price-locked
-    /// for 3 hours on `proofmesh-points`).
+    /// Look up a short-TTL display-hint reward quote for read-only payloads.
+    /// Rejects expired quotes (`expires_at <= now`) and entries older than
+    /// `READ_QUOTE_CACHE_TTL`. Claim paths (`lease_confirmed == true`) never
+    /// read from or write to this cache.
     pub(crate) fn cached_read_quote(
         &self,
         member_id: &str,
         task_id: &str,
         node_id: &str,
         catalogue: bool,
+        now: f64,
     ) -> Option<Value> {
         let key = (
             member_id.to_owned(),
@@ -266,8 +337,10 @@ impl PointsRuntime {
             .unwrap_or_else(|e| e.into_inner());
         guard
             .get(&key)
-            .filter(|(ts, _)| ts.elapsed() < READ_QUOTE_CACHE_TTL)
-            .map(|(_, value)| value.clone())
+            .filter(|entry| {
+                entry.stored_at.elapsed() < READ_QUOTE_CACHE_TTL && entry.expires_at_epoch > now
+            })
+            .map(|entry| entry.quote.clone())
     }
 
     pub(crate) fn store_read_quote(
@@ -278,12 +351,19 @@ impl PointsRuntime {
         catalogue: bool,
         quote: Value,
     ) {
+        let Some(expires_at_epoch) = quote
+            .get("expires_at")
+            .and_then(Value::as_str)
+            .and_then(parse_rfc3339_epoch)
+        else {
+            return;
+        };
         let mut guard = self
             .read_quote_cache
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         if guard.len() >= MAX_READ_QUOTE_CACHE_ENTRIES {
-            guard.retain(|_, (ts, _)| ts.elapsed() < READ_QUOTE_CACHE_TTL);
+            guard.retain(|_, entry| entry.stored_at.elapsed() < READ_QUOTE_CACHE_TTL);
             if guard.len() >= MAX_READ_QUOTE_CACHE_ENTRIES {
                 guard.clear();
             }
@@ -295,7 +375,11 @@ impl PointsRuntime {
                 node_id.to_owned(),
                 catalogue,
             ),
-            (Instant::now(), quote),
+            CachedReadQuote {
+                stored_at: Instant::now(),
+                expires_at_epoch,
+                quote,
+            },
         );
     }
 

@@ -11,10 +11,12 @@ use tokio::sync::{Mutex, Semaphore, SemaphorePermit};
 mod nodes;
 pub(super) mod sessions;
 
+const VERIFICATIONS_TOTALS_TTL: Duration = Duration::from_secs(30);
+
 #[derive(Debug, Clone)]
-struct VerificationsWatermark {
+struct VerificationsTotalsCache {
     source: String,
-    max_run_id: i64,
+    refreshed_at: Instant,
     runs: i64,
     passed: i64,
     ms_total: f64,
@@ -25,7 +27,7 @@ pub(super) struct LiveCache {
     capacity: Semaphore,
     lines: Mutex<Snapshot>,
     sessions: sessions::SessionsCache,
-    verifications: StdMutex<Option<VerificationsWatermark>>,
+    verifications: StdMutex<Option<VerificationsTotalsCache>>,
 }
 
 #[derive(Debug, Default)]
@@ -95,58 +97,42 @@ impl LiveCache {
         }
     }
 
-    /// Append-only watermark aggregate for `verifications` totals. Avoids full
-    /// table scans of 100k+ historical verification rows on every 5s live
-    /// refresh by scanning only `run_id > cached_max_run_id` via the PK index.
+    /// Bounded-TTL full-aggregate cache for `verifications` cluster totals.
+    /// Avoids scanning 100k+ historical verification rows on every 5s live
+    /// refresh while recomputing the exact full-table aggregate at least once
+    /// per TTL window (and immediately on database/relation/filenode change),
+    /// eliminating any permanent drift from out-of-order concurrent commits.
     pub(super) async fn verifications_totals(
         &self,
         db: &mut PgConnection,
     ) -> Result<(i64, i64, f64), DataError> {
-        let (source, max_run_id): (String, i64) = sqlx::query_as(
+        self.verifications_totals_with_ttl(db, VERIFICATIONS_TOTALS_TTL)
+            .await
+    }
+
+    async fn verifications_totals_with_ttl(
+        &self,
+        db: &mut PgConnection,
+        ttl: Duration,
+    ) -> Result<(i64, i64, f64), DataError> {
+        let source: String = sqlx::query_scalar(
             "SELECT concat_ws('/', current_database(), pg_postmaster_start_time(),
-                              pg_is_in_recovery(), pg_relation_filenode('verifications')),
-                    coalesce((SELECT max(run_id) FROM verifications), 0)",
+                              pg_is_in_recovery(), 'verifications'::regclass::oid,
+                              pg_relation_filenode('verifications'))",
         )
         .fetch_one(&mut *db)
         .await?;
 
-        let cached = self
-            .verifications
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-
-        if let Some(prev) = cached.filter(|prev| prev.source == source) {
-            if max_run_id == prev.max_run_id {
+        if !ttl.is_zero() {
+            let cached = self
+                .verifications
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(prev) =
+                cached.filter(|prev| prev.source == source && prev.refreshed_at.elapsed() < ttl)
+            {
                 return Ok((prev.runs, prev.passed, prev.ms_total));
-            }
-            if max_run_id > prev.max_run_id {
-                let (delta_runs, delta_passed, delta_ms): (i64, i64, f64) = sqlx::query_as(
-                    "SELECT count(*),
-                            coalesce(sum(ok), 0)::bigint,
-                            coalesce(sum(duration_ms::float8), 0)
-                     FROM verifications
-                     WHERE run_id > $1 AND run_id <= $2",
-                )
-                .bind(prev.max_run_id)
-                .bind(max_run_id)
-                .fetch_one(&mut *db)
-                .await?;
-                let next = VerificationsWatermark {
-                    source,
-                    max_run_id,
-                    runs: prev.runs + delta_runs,
-                    passed: prev.passed + delta_passed,
-                    ms_total: prev.ms_total + delta_ms,
-                };
-                let mut slot = self.verifications.lock().unwrap_or_else(|e| e.into_inner());
-                if slot
-                    .as_ref()
-                    .is_none_or(|cur| cur.source != next.source || next.max_run_id > cur.max_run_id)
-                {
-                    *slot = Some(next.clone());
-                }
-                return Ok((next.runs, next.passed, next.ms_total));
             }
         }
 
@@ -154,26 +140,18 @@ impl LiveCache {
             "SELECT count(*),
                     coalesce(sum(ok), 0)::bigint,
                     coalesce(sum(duration_ms::float8), 0)
-             FROM verifications
-             WHERE run_id <= $1",
+             FROM verifications",
         )
-        .bind(max_run_id)
         .fetch_one(&mut *db)
         .await?;
-        let fresh = VerificationsWatermark {
+        let fresh = VerificationsTotalsCache {
             source,
-            max_run_id,
+            refreshed_at: Instant::now(),
             runs,
             passed,
             ms_total,
         };
-        let mut slot = self.verifications.lock().unwrap_or_else(|e| e.into_inner());
-        if slot
-            .as_ref()
-            .is_none_or(|cur| cur.source != fresh.source || fresh.max_run_id >= cur.max_run_id)
-        {
-            *slot = Some(fresh);
-        }
+        *self.verifications.lock().unwrap_or_else(|e| e.into_inner()) = Some(fresh);
         Ok((runs, passed, ms_total))
     }
 
@@ -184,5 +162,148 @@ impl LiveCache {
             .acquire()
             .await
             .expect("live projection semaphore stays open")
+    }
+}
+
+#[cfg(test)]
+mod verifications_tests {
+    use super::*;
+    use crate::PgPoolConfig;
+    use sqlx::Connection;
+
+    async fn live_full_aggregate(db: &mut PgConnection) -> (i64, i64, f64) {
+        sqlx::query_as(
+            "SELECT count(*),
+                    coalesce(sum(ok), 0)::bigint,
+                    coalesce(sum(duration_ms::float8), 0)
+             FROM verifications",
+        )
+        .fetch_one(db)
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn pg_verifications_totals_recovers_after_out_of_order_commits() {
+        let Ok(dsn) = std::env::var("PROOFMESH_DATABASE_URL") else {
+            assert_ne!(
+                std::env::var("PROOFMESH_REQUIRE_PG_TEST").as_deref(),
+                Ok("1")
+            );
+            return;
+        };
+        let admin = PgPoolHandle::connect(&PgPoolConfig::new(&dsn))
+            .await
+            .unwrap();
+        let suffix: String = sqlx::query_scalar("SELECT replace(gen_random_uuid()::text, '-', '')")
+            .fetch_one(admin.pool())
+            .await
+            .unwrap();
+        let schema = format!("pm_verif_cache_{suffix}");
+        crate::ensure_migration_schema(&admin, &schema)
+            .await
+            .unwrap();
+        admin.close().await;
+
+        let pool = PgPoolHandle::connect_isolated(&PgPoolConfig {
+            max_connections: 6,
+            ..PgPoolConfig::new(&dsn).with_schema(&schema)
+        })
+        .await
+        .unwrap();
+        crate::apply_schema_migrations(
+            &pool,
+            &crate::load_schema_bundle().unwrap(),
+            1_700_000_000.,
+        )
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO tasks(task_id,module_name,frozen_statement,imports,backend)
+             VALUES ('t','Demo','True','[]','lean')",
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "INSERT INTO nodes(task_id,node_id,status,statement,imports,contributor,version)
+             VALUES ('t','n1','OPEN','True','[]','author:1',1)",
+        )
+        .execute(pool.pool())
+        .await
+        .unwrap();
+
+        let cache = LiveCache::new(4);
+
+        // Start tx_low first so it allocates the smaller run_id, then hold it open.
+        let mut tx_low = pool.begin_read_write().await.unwrap();
+        let low_id: i64 = sqlx::query_scalar(
+            "INSERT INTO verifications(
+                 node_id, lease_epoch, tier, backend, ok, guard_ok,
+                 duration_ms, lean_error_digest, verifiable_fact, compiler_checked
+             ) VALUES ('n1', 1, 'FULL', 'lean', 1, 1, 120, '', 'ok', 1)
+             RETURNING run_id",
+        )
+        .fetch_one(&mut *tx_low)
+        .await
+        .unwrap();
+
+        // Start tx_high second so it allocates a larger run_id, and commit it first.
+        let mut tx_high = pool.begin_read_write().await.unwrap();
+        let high_id: i64 = sqlx::query_scalar(
+            "INSERT INTO verifications(
+                 node_id, lease_epoch, tier, backend, ok, guard_ok,
+                 duration_ms, lean_error_digest, verifiable_fact, compiler_checked
+             ) VALUES ('n1', 1, 'FULL', 'lean', 0, 1, 350, 'err', 'fail', 1)
+             RETURNING run_id",
+        )
+        .fetch_one(&mut *tx_high)
+        .await
+        .unwrap();
+        assert!(high_id > low_id, "expected higher sequence id for tx_high");
+        tx_high.commit().await.unwrap();
+
+        // Populate cache while only tx_high is committed.
+        let mut ro1 = pool.begin_read_only().await.unwrap();
+        let before = cache
+            .verifications_totals_with_ttl(&mut ro1, Duration::from_secs(30))
+            .await
+            .unwrap();
+        let exact_before = live_full_aggregate(&mut ro1).await;
+        ro1.commit().await.unwrap();
+        assert_eq!(before, exact_before);
+        assert_eq!(before, (1, 0, 350.0));
+
+        // Now commit tx_low out of order (smaller run_id committed after larger run_id).
+        tx_low.commit().await.unwrap();
+
+        // Within the TTL window, the cache serves the bounded cached snapshot.
+        let mut ro2 = pool.begin_read_only().await.unwrap();
+        let hit = cache
+            .verifications_totals_with_ttl(&mut ro2, Duration::from_secs(30))
+            .await
+            .unwrap();
+        ro2.commit().await.unwrap();
+        assert_eq!(hit, (1, 0, 350.0));
+
+        // Once the TTL expires, recomputation re-reads the full aggregate and
+        // includes tx_low with zero permanent loss.
+        let mut ro3 = pool.begin_read_only().await.unwrap();
+        let refreshed = cache
+            .verifications_totals_with_ttl(&mut ro3, Duration::ZERO)
+            .await
+            .unwrap();
+        let exact_after = live_full_aggregate(&mut ro3).await;
+        ro3.commit().await.unwrap();
+        assert_eq!(refreshed, exact_after);
+        assert_eq!(refreshed, (2, 1, 470.0));
+
+        pool.close().await;
+        let mut conn = PgConnection::connect(&dsn).await.unwrap();
+        sqlx::query(&format!("DROP SCHEMA \"{schema}\" CASCADE"))
+            .execute(&mut conn)
+            .await
+            .unwrap();
+        conn.close().await.unwrap();
     }
 }
