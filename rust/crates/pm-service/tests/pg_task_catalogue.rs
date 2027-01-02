@@ -395,3 +395,163 @@ async fn large_read_projections() {
     }
     cleanup.finish().await;
 }
+
+#[tokio::test]
+async fn public_task_catalog_sorts_pages_searches_filters_and_redacts() {
+    let Some((pool, cleanup)) = fixture().await else {
+        return;
+    };
+    sqlx::raw_sql(
+        r#"INSERT INTO tasks(
+               task_id, module_name, frozen_statement, imports, backend,
+               status, priority, owner_planner, co_planners, tags, dispatch_enabled
+           ) VALUES
+               ('erdos-101', 'Erdos.P101', 'True', '[]', 'lean', 'ACTIVE', 90, 'secret_owner', '["co_a"]', '["erdos","private_tag"]', 1),
+               ('task-low',  'Alpha.Low',  'True', '[]', 'lean', 'ACTIVE', 10, 'other_owner',  '[]',       '["misc"]', 1),
+               ('task-mid',  'Beta.Mid',   'True', '[]', 'lean', 'MERGED', 50, 'secret_owner', '[]',       '["misc"]', 1),
+               ('erdos-102', 'Erdos.P102', 'True', '[]', 'lean', 'ACTIVE', 30, 'other_owner',  '[]',       '["erdos"]', 1);
+           INSERT INTO nodes(task_id, node_id, status, statement, imports)
+           VALUES
+               ('erdos-101', 'r-101', 'OPEN', 'True', '[]'),
+               ('task-low',  'r-low', 'OPEN', 'True', '[]'),
+               ('task-mid',  'r-mid', 'VERIFIED', 'True', '[]'),
+               ('erdos-102', 'r-102', 'OPEN', 'True', '[]');"#,
+    )
+    .execute(pool.pool())
+    .await
+    .unwrap();
+
+    let service = WorkbenchService::new(PgRepositories::new(pool), TierConfig::default());
+    let now = 1_700_000_001.;
+    let anon = AuthContext::default();
+    let verifier = AuthContext {
+        member_id: Some("vera".into()),
+        primary_role: Some("draft_verifier".into()),
+        roles: BTreeSet::from(["draft_verifier".to_string()]),
+        ..Default::default()
+    };
+    let prover = AuthContext {
+        member_id: Some("ada".into()),
+        primary_role: Some("prover".into()),
+        roles: BTreeSet::from(["prover".to_string()]),
+        ..Default::default()
+    };
+
+    // 1. SQL-pushed-down priority-desc across two pages + public redaction.
+    let (q1, _) = pm_domain::CatalogQuery::parse_cluster_tasks(&[
+        ("public".into(), "1".into()),
+        ("page".into(), "1".into()),
+        ("limit".into(), "2".into()),
+        ("sort".into(), "priority-desc".into()),
+    ])
+    .unwrap();
+    let p1 = service
+        .public_task_catalog(&anon, now, q1, true, true)
+        .await
+        .unwrap();
+    assert_eq!(p1["total"], 4);
+    assert_eq!(p1["has_more"], true);
+    assert_eq!(p1["status_counts"]["ALL"], 4);
+    assert_eq!(p1["status_counts"]["ACTIVE"], 3);
+    assert_eq!(p1["status_counts"]["MERGED"], 1);
+    let ids1: Vec<&str> = p1["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids1, vec!["erdos-101", "task-mid"]);
+    for item in p1["items"].as_array().unwrap() {
+        assert!(item["owner_planner"].is_null());
+        assert_eq!(item["co_planners"], serde_json::json!([]));
+        assert_eq!(item["tags"], serde_json::json!([]));
+    }
+
+    let (q2, _) = pm_domain::CatalogQuery::parse_cluster_tasks(&[
+        ("public".into(), "1".into()),
+        ("page".into(), "2".into()),
+        ("limit".into(), "2".into()),
+        ("sort".into(), "priority-desc".into()),
+    ])
+    .unwrap();
+    let p2 = service
+        .public_task_catalog(&verifier, now, q2, true, true)
+        .await
+        .unwrap();
+    assert_eq!(p2["has_more"], false);
+    let ids2: Vec<&str> = p2["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(ids2, vec!["erdos-102", "task-low"]);
+    assert!(p2["items"][0]["owner_planner"].is_null());
+
+    // 2. SQL-pushed-down task_id-asc & authenticated prover keeps private fields.
+    let (q_id, _) = pm_domain::CatalogQuery::parse_cluster_tasks(&[
+        ("sort".into(), "task_id-asc".into()),
+        ("limit".into(), "10".into()),
+    ])
+    .unwrap();
+    let by_id = service
+        .public_task_catalog(&prover, now, q_id, false, true)
+        .await
+        .unwrap();
+    let id_order: Vec<&str> = by_id["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        id_order,
+        vec!["erdos-101", "erdos-102", "task-low", "task-mid"]
+    );
+    assert_eq!(by_id["items"][0]["owner_planner"], "secret_owner");
+    assert_eq!(
+        by_id["items"][0]["co_planners"],
+        serde_json::json!(["co_a"])
+    );
+
+    // 3. Search fallback (`q`) never leaks private owner_planner/tags in public mode,
+    //    but matches owner_planner in authenticated prover mode.
+    let (q_owner_pub, _) = pm_domain::CatalogQuery::parse_cluster_tasks(&[
+        ("public".into(), "1".into()),
+        ("q".into(), "secret_owner".into()),
+    ])
+    .unwrap();
+    let pub_owner = service
+        .public_task_catalog(&anon, now, q_owner_pub.clone(), true, true)
+        .await
+        .unwrap();
+    assert_eq!(pub_owner["total"], 0);
+    let priv_owner = service
+        .public_task_catalog(&prover, now, q_owner_pub, false, true)
+        .await
+        .unwrap();
+    assert_eq!(priv_owner["total"], 2);
+
+    // 4. Topic filter fallback (`topic=erdos`) returns matching tasks and scoped pill counts.
+    let (q_topic, _) = pm_domain::CatalogQuery::parse_cluster_tasks(&[
+        ("public".into(), "1".into()),
+        ("topic".into(), "erdos".into()),
+        ("sort".into(), "priority-desc".into()),
+    ])
+    .unwrap();
+    let erdos = service
+        .public_task_catalog(&anon, now, q_topic, true, true)
+        .await
+        .unwrap();
+    assert_eq!(erdos["total"], 2);
+    assert_eq!(erdos["status_counts"]["ALL"], 2);
+    let erdos_ids: Vec<&str> = erdos["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["task_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(erdos_ids, vec!["erdos-101", "erdos-102"]);
+
+    cleanup.finish().await;
+}

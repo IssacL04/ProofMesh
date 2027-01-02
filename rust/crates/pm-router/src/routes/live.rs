@@ -427,24 +427,21 @@ pub async fn cluster_tasks(State(state): State<AppState>, request: Request) -> R
     {
         return response;
     }
-    let method = request.method().clone();
-    let headers = request.headers().clone();
     match state
         .service()
         .cluster_tasks(&auth, now, query, public)
         .await
     {
-        Ok(payload) => {
-            let mut response = super::validated_json_response(&payload, &headers);
-            if !auth.authenticated() {
-                response.headers_mut().insert(
-                    header::CACHE_CONTROL,
-                    HeaderValue::from_static("public, max-age=3, stale-while-revalidate=10"),
-                );
+        Ok(mut payload) => {
+            state.service().redact_value(&mut payload);
+            let mut response = super::validated_json_response(&payload, request.headers());
+            // Verifier-only readers also get a redacted view, but it stays private.
+            if public_query && public && !auth.authenticated() {
+                cache_anonymous_live(&request, &mut response);
             }
             state
                 .traffic
-                .apply(&method, principal, Query::TASKS, response)
+                .apply(request.method(), principal, Query::TASKS, response)
         }
         Err(error) => ApiError::from(error).into_response(),
     }

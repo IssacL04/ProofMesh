@@ -15,6 +15,22 @@ fn context(member: Option<&str>, role: &str) -> AuthContext {
 
 #[async_trait::async_trait]
 impl ReadService for StubService {
+    fn redact_value(&self, value: &mut Value) {
+        fn scrub(v: &mut Value) {
+            match v {
+                Value::String(s) => {
+                    if s.contains("pmt_secret_leak") {
+                        *s = s.replace("pmt_secret_leak", "[REDACTED]");
+                    }
+                }
+                Value::Array(arr) => arr.iter_mut().for_each(scrub),
+                Value::Object(map) => map.values_mut().for_each(scrub),
+                _ => {}
+            }
+        }
+        scrub(value);
+    }
+
     fn runtime(&self) -> Result<RuntimeInfo, DomainError> {
         self.runtime_result.clone()
     }
@@ -220,6 +236,35 @@ impl ReadService for StubService {
         _query: &pm_domain::TaskNoteQuery,
     ) -> Result<Value, DomainError> {
         Ok(json!({"task_id": task_id, "notes": []}))
+    }
+
+    async fn cluster_tasks(
+        &self,
+        _auth: &AuthContext,
+        _now: f64,
+        query: pm_domain::CatalogQuery,
+        public: bool,
+    ) -> Result<Value, DomainError> {
+        let mut item = json!({
+            "task_id": "T-1",
+            "module_name": "Main",
+            "status": "ACTIVE",
+            "priority": 42,
+            "pause_reason": "diag pmt_secret_leak",
+        });
+        if !public {
+            item["owner_planner"] = json!("secret_owner");
+            item["co_planners"] = json!(["co_owner"]);
+            item["tags"] = json!(["internal_tag"]);
+        }
+        Ok(json!({
+            "items": [item],
+            "page": query.page,
+            "limit": query.limit,
+            "total": 1,
+            "has_more": false,
+            "public": public,
+        }))
     }
 
     async fn dispatch_queue(

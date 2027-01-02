@@ -228,3 +228,89 @@ async fn verifier_only_token_is_forbidden_on_agent_notices_but_allowed_on_site_n
     let (status, _, _) = call(app, request_with_token("/api/site-notices", "verifier")).await;
     assert_eq!(status, StatusCode::OK);
 }
+
+#[tokio::test]
+async fn cluster_tasks_shares_public_cache_redaction_and_etag_contract_with_live() {
+    let app = build_router(state_with(&[RouteGroup::ClusterLive]));
+    let assert_shared = |headers: &HeaderMap| {
+        assert_eq!(
+            header_text(headers, "cache-control"),
+            "public, max-age=3, stale-while-revalidate=10"
+        );
+        assert_eq!(
+            header_text(headers, "vary"),
+            "Authorization, Cookie, X-Request-Id"
+        );
+    };
+
+    // 1. Anonymous public=1 gets shared cache headers, redaction before ETag, and 304 parity.
+    let (status, headers, body) = call(app.clone(), request("/api/cluster/tasks?public=1")).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_shared(&headers);
+    let payload = json(&body);
+    assert_eq!(payload["public"], true);
+    assert_eq!(payload["items"][0]["task_id"], "T-1");
+    assert!(payload["items"][0].get("owner_planner").is_none());
+    assert!(payload["items"][0].get("co_planners").is_none());
+    assert!(payload["items"][0].get("tags").is_none());
+    assert_eq!(payload["items"][0]["pause_reason"], "diag [REDACTED]");
+    assert!(!String::from_utf8_lossy(&body).contains("pmt_secret_leak"));
+
+    let etag = header_text(&headers, "etag");
+    assert_weak_etag(&etag);
+    let conditional = Request::builder()
+        .uri("/api/cluster/tasks?public=1")
+        .header(header::IF_NONE_MATCH, etag.clone())
+        .body(Body::empty())
+        .expect("request");
+    let (status, headers, body) = call(app.clone(), conditional).await;
+    assert_eq!(status, StatusCode::NOT_MODIFIED);
+    assert!(body.is_empty());
+    assert_eq!(header_text(&headers, "etag"), etag);
+    assert_shared(&headers);
+
+    // 2. Anonymous public=0 is unauthorized with no-store.
+    let (status, headers, _) = call(app.clone(), request("/api/cluster/tasks?public=0")).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(header_text(&headers, "cache-control"), "no-store");
+
+    // 3. Credentials, cookies, and caller X-Request-Id keep responses private (matching cluster/live).
+    for (name, value, expected_public) in [
+        ("authorization", "Bearer member".to_owned(), false),
+        ("authorization", "Bearer verifier".to_owned(), true),
+        ("authorization", "Basic ignored".to_owned(), true),
+        (
+            "cookie",
+            format!("__Host-proofmesh_session={}", session_cookie_for("member")),
+            false,
+        ),
+        ("cookie", "other=value".to_owned(), true),
+        ("x-request-id", "client-456".to_owned(), true),
+    ] {
+        let build = || {
+            Request::builder()
+                .uri("/api/cluster/tasks?public=1")
+                .header(name, &value)
+        };
+        let (status, headers, body) = call(app.clone(), build().body(Body::empty()).unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{name}: {value}");
+        let body_json = json(&body);
+        assert_eq!(body_json["public"], expected_public, "{name}: {value}");
+        assert_eq!(
+            body_json["items"][0].get("owner_planner").is_some(),
+            !expected_public
+        );
+        assert_eq!(body_json["items"][0]["pause_reason"], "diag [REDACTED]");
+        assert_eq!(header_text(&headers, "cache-control"), "private, no-cache");
+        let etag = header_text(&headers, "etag");
+        let conditional = build()
+            .header(header::IF_NONE_MATCH, &etag)
+            .body(Body::empty())
+            .unwrap();
+        let (status, headers, body) = call(app.clone(), conditional).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert!(body.is_empty());
+        assert_eq!(header_text(&headers, "cache-control"), "private, no-cache");
+        assert_eq!(header_text(&headers, "etag"), etag);
+    }
+}
