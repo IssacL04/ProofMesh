@@ -500,13 +500,15 @@ impl PointsServiceClient {
     }
 
     pub async fn claim(&self, payload: &Value) -> Option<Value> {
-        self.send(
-            self.http
-                .post(self.base_url.join("v1/claims").ok()?)
-                .json(payload),
-            true,
-        )
-        .await
+        self.try_claim(payload).await.ok()
+    }
+
+    async fn try_claim(&self, payload: &Value) -> Result<Value, SendFailure> {
+        let url = self
+            .base_url
+            .join("v1/claims")
+            .map_err(|_| SendFailure::Retry)?;
+        self.try_send(self.http.post(url).json(payload), true).await
     }
 
     pub async fn leaderboard(&self) -> Option<Value> {
