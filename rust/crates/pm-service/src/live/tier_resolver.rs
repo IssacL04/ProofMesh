@@ -62,11 +62,11 @@ impl ModelTierResolver {
     }
 
     pub fn snapshot(&self) -> Arc<TierSnapshot> {
-        self.0.read().expect("model tier lock").clone()
+        self.0.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
     pub fn publish(&self, mut next: TierSnapshot) -> Arc<TierSnapshot> {
-        let mut current = self.0.write().expect("model tier lock");
+        let mut current = self.0.write().unwrap_or_else(|e| e.into_inner());
         next.version = current.version + 1;
         let next = Arc::new(next);
         let old = std::mem::replace(&mut *current, next.clone());
