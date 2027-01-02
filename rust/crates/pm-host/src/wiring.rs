@@ -66,6 +66,8 @@ pub struct RegistryService<R, S> {
     live_coalescer: Arc<InFlightLiveCoalescer>,
     /// Zero-TTL in-flight singleflight coalescer for `/api/tasks`.
     tasks_coalescer: Arc<InFlightCoalescer<TasksCoalesceKey, Vec<Value>>>,
+    /// Zero-TTL in-flight singleflight coalescer for `/api/tasks/{task_id}`.
+    task_overview_coalescer: Arc<InFlightCoalescer<TaskOverviewCoalesceKey, Value>>,
     /// Zero-TTL in-flight singleflight coalescer for `/api/dispatch/queue`.
     dispatch_coalescer: Arc<InFlightCoalescer<DispatchCoalesceKey, Value>>,
     /// Digest-keyed index of members carrying personal model-tier overrides.
@@ -88,6 +90,7 @@ impl<R, S> RegistryService<R, S> {
             leaderboard_cache: Arc::new(LeaderboardCache::new(public_live_cache_ttl)),
             live_coalescer: Arc::new(InFlightLiveCoalescer::default()),
             tasks_coalescer: Arc::new(InFlightCoalescer::default()),
+            task_overview_coalescer: Arc::new(InFlightCoalescer::default()),
             dispatch_coalescer: Arc::new(InFlightCoalescer::default()),
             member_overrides: Arc::new(MemberOverrideIndex::default()),
             health_extras,
@@ -150,7 +153,7 @@ pub(crate) use admin::{AdminLiveCache, AdminOverviewDeps, AdminOverviewSummary};
 pub(crate) use live_cache::{
     live_sections_index, DispatchCoalesceKey, InFlightCoalescer, InFlightLiveCoalescer,
     LeaderboardCache, LiveCoalesceKey, MemberOverrideIndex, PrivateScope, SnapshotCache,
-    TasksCoalesceKey,
+    TaskOverviewCoalesceKey, TasksCoalesceKey,
 };
 
 /// Fail-closed service used when the host is started without PostgreSQL.

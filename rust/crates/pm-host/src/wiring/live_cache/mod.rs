@@ -16,7 +16,9 @@ use pm_domain::DomainError;
 use pm_router::LiveResponse;
 use pm_service::live::{LiveSections, LiveSnapshot};
 
-pub(crate) use coalesce::{DispatchCoalesceKey, InFlightCoalescer, TasksCoalesceKey};
+pub(crate) use coalesce::{
+    DispatchCoalesceKey, InFlightCoalescer, TaskOverviewCoalesceKey, TasksCoalesceKey,
+};
 pub(crate) use private::{
     InFlightLiveCoalescer, LiveCoalesceKey, MemberOverrideIndex, PrivateScope,
 };

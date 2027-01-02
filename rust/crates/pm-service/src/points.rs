@@ -9,6 +9,10 @@ use std::time::{Duration, Instant};
 
 pub const SCORING_MODE_KEY: &str = "scoring_mode";
 const SCORING_MODE_CACHE_TTL: Duration = Duration::from_secs(5);
+const READ_QUOTE_CACHE_TTL: Duration = Duration::from_secs(30);
+const MAX_READ_QUOTE_CACHE_ENTRIES: usize = 8_192;
+
+type ReadQuoteCacheKey = (String, String, String, bool);
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -125,6 +129,7 @@ pub struct PointsRuntime {
     client: Option<PointsServiceClient>,
     pmev_token: Option<String>,
     mode_cache: Mutex<Option<(Instant, ScoringMode)>>,
+    read_quote_cache: Mutex<HashMap<ReadQuoteCacheKey, (Instant, Value)>>,
 }
 
 impl std::fmt::Debug for PointsRuntime {
@@ -148,6 +153,7 @@ impl PointsRuntime {
             client,
             pmev_token: None,
             mode_cache: Mutex::new(None),
+            read_quote_cache: Mutex::new(HashMap::new()),
         }
     }
 
@@ -232,7 +238,65 @@ impl PointsRuntime {
         };
         *self.mode_cache.lock().unwrap_or_else(|e| e.into_inner()) =
             Some((Instant::now(), setting.value));
+        self.read_quote_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         Ok(setting)
+    }
+
+    /// Look up a cached read-only public reward quote (quotes are price-locked
+    /// for 3 hours on `proofmesh-points`).
+    pub(crate) fn cached_read_quote(
+        &self,
+        member_id: &str,
+        task_id: &str,
+        node_id: &str,
+        catalogue: bool,
+    ) -> Option<Value> {
+        let key = (
+            member_id.to_owned(),
+            task_id.to_owned(),
+            node_id.to_owned(),
+            catalogue,
+        );
+        let guard = self
+            .read_quote_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard
+            .get(&key)
+            .filter(|(ts, _)| ts.elapsed() < READ_QUOTE_CACHE_TTL)
+            .map(|(_, value)| value.clone())
+    }
+
+    pub(crate) fn store_read_quote(
+        &self,
+        member_id: &str,
+        task_id: &str,
+        node_id: &str,
+        catalogue: bool,
+        quote: Value,
+    ) {
+        let mut guard = self
+            .read_quote_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_READ_QUOTE_CACHE_ENTRIES {
+            guard.retain(|_, (ts, _)| ts.elapsed() < READ_QUOTE_CACHE_TTL);
+            if guard.len() >= MAX_READ_QUOTE_CACHE_ENTRIES {
+                guard.clear();
+            }
+        }
+        guard.insert(
+            (
+                member_id.to_owned(),
+                task_id.to_owned(),
+                node_id.to_owned(),
+                catalogue,
+            ),
+            (Instant::now(), quote),
+        );
     }
 
     pub async fn mode(&self) -> ScoringMode {

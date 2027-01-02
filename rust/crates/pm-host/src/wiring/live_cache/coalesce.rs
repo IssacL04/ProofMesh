@@ -7,6 +7,16 @@ use pm_domain::DomainError;
 
 use super::{Flight, FlightGuard};
 
+/// Key for zero-TTL in-flight singleflight coalescing of `GET /api/tasks/{task_id}`.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct TaskOverviewCoalesceKey {
+    pub(crate) task_id: String,
+    pub(crate) include_proofs: bool,
+    pub(crate) can_read_history: bool,
+    pub(crate) include_pending_proposals: bool,
+    pub(crate) include_planner_fields: bool,
+}
+
 /// Key for zero-TTL in-flight singleflight coalescing of `GET /api/tasks`.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct TasksCoalesceKey {

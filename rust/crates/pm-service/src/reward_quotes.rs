@@ -119,50 +119,77 @@ pub async fn attach_point_quotes(
     if keys.is_empty() {
         return false;
     }
-    let targets = match tokio::time::timeout(
-        Duration::from_millis(160),
-        runtime
-            .repository()
-            .point_quote_targets(&keys, now, lease_confirmed),
-    )
-    .await
-    {
-        Ok(Ok(targets)) if !targets.is_empty() => targets,
-        _ => return false,
-    };
-    let targets_by_node: HashMap<(String, String), &str> = targets
-        .iter()
-        .filter_map(|target| {
-            Some((
-                key(target, None, catalogue)?,
-                target.get("target_key")?.as_str()?,
-            ))
-        })
-        .collect();
-    let quote_request = json!({
-        "user_id": member_id,
-        "member_login": member_id,
-        "targets": &targets,
-    });
-    let Some(response) = client.quotes(&quote_request).await else {
-        return false;
-    };
-    if response.get("user_id").and_then(Value::as_str) != Some(member_id) {
+    let mut resolved: HashMap<(String, String), Value> = HashMap::new();
+    let mut missing = Vec::new();
+    if lease_confirmed {
+        missing = keys;
+    } else {
+        for (task_id, node_id) in keys {
+            if let Some(quote) = runtime.cached_read_quote(member_id, &task_id, &node_id, catalogue)
+            {
+                resolved.insert((task_id, node_id), quote);
+            } else {
+                missing.push((task_id, node_id));
+            }
+        }
+    }
+    if !missing.is_empty() {
+        if let Ok(Ok(targets)) = tokio::time::timeout(
+            Duration::from_millis(160),
+            runtime
+                .repository()
+                .point_quote_targets(&missing, now, lease_confirmed),
+        )
+        .await
+        {
+            if !targets.is_empty() {
+                let targets_by_node: HashMap<(String, String), &str> = targets
+                    .iter()
+                    .filter_map(|target| {
+                        Some((
+                            key(target, None, catalogue)?,
+                            target.get("target_key")?.as_str()?,
+                        ))
+                    })
+                    .collect();
+                let quote_request = json!({
+                    "user_id": member_id,
+                    "member_login": member_id,
+                    "targets": &targets,
+                });
+                if let Some(response) = client.quotes(&quote_request).await {
+                    if response.get("user_id").and_then(Value::as_str) == Some(member_id) {
+                        if let Some(rows) = response.get("quotes").and_then(Value::as_array) {
+                            let by_key: HashMap<&str, Value> = rows
+                                .iter()
+                                .filter_map(|row| {
+                                    Some((row.get("target_key")?.as_str()?, public_quote(row)?))
+                                })
+                                .collect();
+                            for (node_key, target_key) in targets_by_node {
+                                if let Some(quote) = by_key.get(target_key) {
+                                    runtime.store_read_quote(
+                                        member_id,
+                                        &node_key.0,
+                                        &node_key.1,
+                                        catalogue,
+                                        quote.clone(),
+                                    );
+                                    resolved.insert(node_key, quote.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if resolved.is_empty() {
         return false;
     }
-    let Some(rows) = response.get("quotes").and_then(Value::as_array) else {
-        return false;
-    };
-    let by_key: HashMap<&str, Value> = rows
-        .iter()
-        .filter_map(|row| Some((row.get("target_key")?.as_str()?, public_quote(row)?)))
-        .collect();
     let mut attached = false;
     visit_nodes(payload, |node, task_id| {
-        if let Some(quote) = key(node, task_id, catalogue)
-            .and_then(|key| targets_by_node.get(&key))
-            .and_then(|target_key| by_key.get(target_key))
-        {
+        if let Some(quote) = key(node, task_id, catalogue).and_then(|k| resolved.get(&k)) {
             node["reward_quote"] = quote.clone();
             attached = true;
         }

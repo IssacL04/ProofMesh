@@ -109,4 +109,53 @@ where
             .await?;
         Ok(payload)
     }
+
+    pub(super) async fn coalesced_task_overview(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        task_id: &str,
+        include_proofs: bool,
+    ) -> Result<Value, DomainError> {
+        auth.authorize(ReadRoute::Tasks)?;
+        let can_read_history = matches!(
+            auth.primary_role.as_deref(),
+            Some("prover" | "planner" | "admin")
+        );
+        let include_pending_proposals = auth.planner() || auth.roles.contains("prover");
+        let include_planner_fields = auth.planner();
+        let key = TaskOverviewCoalesceKey {
+            task_id: task_id.to_owned(),
+            include_proofs,
+            can_read_history,
+            include_pending_proposals,
+            include_planner_fields,
+        };
+        let (mut payload, hit) = self
+            .task_overview_coalescer
+            .get_or_load(
+                key,
+                self.registry.workbench.get_task_overview_with_options(
+                    auth,
+                    now,
+                    task_id,
+                    include_proofs,
+                ),
+            )
+            .await?;
+        if hit {
+            // Recompute per-caller `draft_lease_matches` from `claimed_by` so
+            // coalesced provers never observe another agent's lease flag.
+            let draft_agent = auth.agent_id.as_deref().or(auth.member_id.as_deref());
+            if let Some(nodes) = payload.get_mut("nodes").and_then(Value::as_array_mut) {
+                for node in nodes {
+                    let leased = node.get("status").and_then(Value::as_str) == Some("LEASED");
+                    let claimed_by = node.get("claimed_by").and_then(Value::as_str);
+                    let matches = leased && draft_agent.is_some() && claimed_by == draft_agent;
+                    node["draft_lease_matches"] = Value::Bool(matches);
+                }
+            }
+        }
+        Ok(payload)
+    }
 }

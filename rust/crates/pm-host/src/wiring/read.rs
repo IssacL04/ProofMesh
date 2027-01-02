@@ -200,10 +200,7 @@ where
         now: f64,
         task_id: &str,
     ) -> Result<Value, DomainError> {
-        self.registry
-            .workbench
-            .get_task_overview(auth, now, task_id)
-            .await
+        self.coalesced_task_overview(auth, now, task_id, true).await
     }
 
     async fn task_overview_with_options(
@@ -213,9 +210,7 @@ where
         task_id: &str,
         include_proofs: bool,
     ) -> Result<Value, DomainError> {
-        self.registry
-            .workbench
-            .get_task_overview_with_options(auth, now, task_id, include_proofs)
+        self.coalesced_task_overview(auth, now, task_id, include_proofs)
             .await
     }
 

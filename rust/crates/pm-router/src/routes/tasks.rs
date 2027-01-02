@@ -348,15 +348,13 @@ pub async fn overview(
         .await
     {
         Ok(mut payload) => {
+            let method = request.method().clone();
+            let headers = request.headers().clone();
             let _ = add_reward_quotes(&state, &auth, &mut payload, now).await;
             // Keep summary and full validators distinct even when a task has no
             // pruned nodes and the caller cannot see merged source fields.
-            state.traffic.apply(
-                request.method(),
-                &auth,
-                Query::TASK,
-                overview_response(&payload, include_proofs, request.headers()),
-            )
+            let response = overview_response(payload, include_proofs, &headers).await;
+            state.traffic.apply(&method, &auth, Query::TASK, response)
         }
         Err(error) => ApiError::from(error).into_response(),
     }
@@ -365,15 +363,44 @@ pub async fn overview(
 /// Single-pass validator + JSON body serializer for `GET /api/tasks/{task_id}`.
 /// Avoids cloning and double-serializing multi-megabyte task trees while
 /// excluding volatile `server_time` from the weak ETag and partitioning
-/// `include_proofs=0` vs `include_proofs=1`.
-fn overview_response(
-    payload: &serde_json::Value,
+/// `include_proofs=0` vs `include_proofs=1`. Offloads large task overviews to
+/// a blocking thread so multi-MiB serialization does not stall Tokio workers.
+async fn overview_response(
+    payload: serde_json::Value,
     include_proofs: bool,
     headers: &axum::http::HeaderMap,
 ) -> Response {
-    let Some(map) = payload.as_object() else {
+    let offload = include_proofs
+        || payload
+            .get("nodes")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|nodes| nodes.len() >= 16);
+    let encoded = if offload {
+        match tokio::task::spawn_blocking(move || encode_overview_payload(&payload, include_proofs))
+            .await
+        {
+            Ok(encoded) => encoded,
+            Err(_) => return ApiError::internal("serialize_payload").into_response(),
+        }
+    } else {
+        encode_overview_payload(&payload, include_proofs)
+    };
+    let Some((etag, body)) = encoded else {
         return ApiError::internal("serialize_payload").into_response();
     };
+    if super::etag_matches_headers(headers, &etag) {
+        return super::not_modified(&etag);
+    }
+    let mut response = super::json_bytes(body);
+    super::insert_validator_headers(&mut response, &etag);
+    response
+}
+
+fn encode_overview_payload(
+    payload: &serde_json::Value,
+    include_proofs: bool,
+) -> Option<(String, axum::body::Bytes)> {
+    let map = payload.as_object()?;
     let prefix: &[u8] = if include_proofs {
         b"task_view_include_proofs=1\0"
     } else {
@@ -391,34 +418,23 @@ fn overview_response(
         if wrote_any {
             bytes.push(b',');
         }
-        if serde_json::to_writer(&mut bytes, key).is_err() {
-            return ApiError::internal("serialize_payload").into_response();
-        }
+        serde_json::to_writer(&mut bytes, key).ok()?;
         bytes.push(b':');
-        if serde_json::to_writer(&mut bytes, value).is_err() {
-            return ApiError::internal("serialize_payload").into_response();
-        }
+        serde_json::to_writer(&mut bytes, value).ok()?;
         wrote_any = true;
     }
     bytes.push(b'}');
     let etag = crate::weak_etag(&bytes);
-    if super::etag_matches_headers(headers, &etag) {
-        return super::not_modified(&etag);
-    }
     if let Some(server_time) = map.get("server_time") {
         bytes.pop();
         if wrote_any {
             bytes.push(b',');
         }
         bytes.extend_from_slice(b"\"server_time\":");
-        if serde_json::to_writer(&mut bytes, server_time).is_err() {
-            return ApiError::internal("serialize_payload").into_response();
-        }
+        serde_json::to_writer(&mut bytes, server_time).ok()?;
         bytes.push(b'}');
     }
-    let mut response = super::json_bytes(axum::body::Bytes::from(bytes).slice(start..));
-    super::insert_validator_headers(&mut response, &etag);
-    response
+    Some((etag, axum::body::Bytes::from(bytes).slice(start..)))
 }
 
 /// `GET /api/tasks/{task_id}/notes` — task note feed (#416 E).
@@ -474,7 +490,7 @@ mod tests {
         let p1 = json!({"task_id": "T-1", "nodes": [{"node_id": "n1"}], "server_time": 100.0});
         let p2 = json!({"task_id": "T-1", "nodes": [{"node_id": "n1"}], "server_time": 250.5});
 
-        let r_summary = overview_response(&p1, false, &HeaderMap::new());
+        let r_summary = overview_response(p1.clone(), false, &HeaderMap::new()).await;
         assert_eq!(r_summary.status(), StatusCode::OK);
         let etag_summary = r_summary.headers()[header::ETAG]
             .to_str()
@@ -484,19 +500,19 @@ mod tests {
         let parsed: Value = serde_json::from_slice(&body_bytes).unwrap();
         assert_eq!(parsed, p1);
 
-        let r_full = overview_response(&p1, true, &HeaderMap::new());
+        let r_full = overview_response(p1.clone(), true, &HeaderMap::new()).await;
         let etag_full = r_full.headers()[header::ETAG].to_str().unwrap().to_owned();
         assert_ne!(etag_summary, etag_full);
 
         let mut cond = HeaderMap::new();
         cond.insert(header::IF_NONE_MATCH, etag_summary.parse().unwrap());
-        let r_304 = overview_response(&p2, false, &cond);
+        let r_304 = overview_response(p2.clone(), false, &cond).await;
         assert_eq!(r_304.status(), StatusCode::NOT_MODIFIED);
-        let r_mismatch = overview_response(&p2, true, &cond);
+        let r_mismatch = overview_response(p2.clone(), true, &cond).await;
         assert_eq!(r_mismatch.status(), StatusCode::OK);
 
         let only_st = json!({"server_time": 42.0});
-        let r_only = overview_response(&only_st, false, &HeaderMap::new());
+        let r_only = overview_response(only_st.clone(), false, &HeaderMap::new()).await;
         let only_bytes = to_bytes(r_only.into_body(), usize::MAX).await.unwrap();
         assert_eq!(
             serde_json::from_slice::<Value>(&only_bytes).unwrap(),

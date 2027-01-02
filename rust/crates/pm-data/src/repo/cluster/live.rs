@@ -19,7 +19,7 @@ impl PgRepositories {
         let history =
             contribution::load(&mut tx, &self.live_cache, false, include_raw_sessions).await?;
         raw.totals = if include_raw_sessions {
-            totals(&mut tx, history.active_seconds).await?
+            totals(&mut tx, Some(&self.live_cache), history.active_seconds).await?
         } else {
             task_totals(&mut tx, history.active_seconds).await?
         };
@@ -98,7 +98,7 @@ pub(super) async fn snapshot(
         schedule: policy(db, now).await?,
         tasks,
         task_rollup,
-        totals: totals(db, history.active_seconds).await?,
+        totals: totals(db, contributions, history.active_seconds).await?,
         recent_verifications: list(db, sqlx::query(RECENT_VERIFICATIONS)).await?,
         recent_completions: history.recent,
         ..member_presence(db, now, window).await?
@@ -107,8 +107,17 @@ pub(super) async fn snapshot(
 
 async fn totals(
     db: &mut PgConnection,
+    cache: Option<&live_cache::LiveCache>,
     active_seconds_total: f64,
 ) -> Result<ClusterTotalsRecord, DataError> {
+    if let Some(cache) = cache {
+        let mut record = task_totals(db, active_seconds_total).await?;
+        let (runs, passed, ms_total) = cache.verifications_totals(db).await?;
+        record.verification_runs = runs;
+        record.verification_runs_passed = passed;
+        record.verification_ms_total = ms_total;
+        return Ok(record);
+    }
     let row = sqlx::query(TOTALS).fetch_one(db).await?;
     Ok(ClusterTotalsRecord {
         tasks_total: row.try_get("tasks_total")?,
@@ -175,22 +184,16 @@ async fn summary_only(db: &mut PgConnection) -> Result<contribution::History, Da
 }
 
 const TASK_TOTALS: &str = "
-SELECT count(*) AS tasks_total,
-       count(*) FILTER (WHERE merged_source IS NOT NULL OR merged_manifest_json IS NOT NULL) AS tasks_merged
-FROM tasks";
+SELECT (SELECT count(*) FROM tasks) AS tasks_total,
+       (SELECT count(*) FROM tasks WHERE merged_source IS NOT NULL OR merged_manifest_json IS NOT NULL) AS tasks_merged";
 
 const TOTALS: &str = "
-SELECT t.tasks_total,
-       t.tasks_merged,
+SELECT (SELECT count(*) FROM tasks) AS tasks_total,
+       (SELECT count(*) FROM tasks WHERE merged_source IS NOT NULL OR merged_manifest_json IS NOT NULL) AS tasks_merged,
        v.verification_runs,
        v.verification_runs_passed,
        v.verification_ms_total
 FROM (
-    SELECT count(*) AS tasks_total,
-           count(*) FILTER (WHERE merged_source IS NOT NULL OR merged_manifest_json IS NOT NULL) AS tasks_merged
-    FROM tasks
-) t
-CROSS JOIN (
     SELECT count(*) AS verification_runs,
            coalesce(sum(ok), 0)::bigint AS verification_runs_passed,
            coalesce(sum(duration_ms::float8), 0) AS verification_ms_total
