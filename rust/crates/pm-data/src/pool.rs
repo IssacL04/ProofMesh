@@ -327,7 +327,7 @@ impl PgPoolHandle {
     }
 
     pub async fn health_check(&self) -> Result<(), DataError> {
-        sqlx::query("SELECT 1").execute(self.reader_pool()).await?;
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
     }
     pub async fn begin_read_only(&self) -> Result<Transaction<'_, Postgres>, DataError> {
