@@ -67,7 +67,7 @@ pub struct TreeCursor {
 // failures only, with a bounded lookup in cache_lookup.
 const OVERVIEW: &str = "
 WITH expired_leases AS MATERIALIZED (
-    SELECT node_id FROM nodes WHERE status = 'LEASED' AND lease_expires_at <= $2
+    SELECT node_id FROM nodes WHERE task_id = $1 AND status = 'LEASED' AND lease_expires_at <= $2
 ), scoped AS MATERIALIZED (
     SELECT n.node_id, n.parent_node_id, n.version, n.dispatch_paused,
         CASE WHEN n.status = 'LEASED' AND e.node_id IS NOT NULL THEN 'OPEN' ELSE n.status END AS status

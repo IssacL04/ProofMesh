@@ -129,7 +129,7 @@ ORDER BY n.id DESC";
 
 pub(super) const BROADCAST_OVERVIEW_LEASES: &str = "
 SELECT 'nodes'::text AS queue, coalesce(claimed_by, '') AS holder, lease_expires_at AS expires_at
-FROM nodes WHERE status IN ('LEASED', 'CLAIMED') AND lease_expires_at > $1
+FROM nodes WHERE status = 'LEASED' AND lease_expires_at > $1
 ORDER BY expires_at ASC
 LIMIT 500";
 

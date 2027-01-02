@@ -85,7 +85,7 @@ impl PointsRepository for PgRepositories {
         let row = sqlx::query(
             "SELECT name, value, version FROM runtime_settings WHERE name = 'scoring_mode'",
         )
-        .fetch_optional(self.pool.pool())
+        .fetch_optional(self.pool.reader_pool())
         .await?;
         row.map(|row| {
             Ok(pm_domain::RuntimeSettingRecord {

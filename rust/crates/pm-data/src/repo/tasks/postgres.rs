@@ -6,7 +6,7 @@ impl TaskRepository for PgRepositories {
         // Same scope and ordering as the unfiltered catalogue, without node aggregates.
         Ok(
             sqlx::query_as("SELECT task_id, module_name FROM tasks ORDER BY task_id")
-                .fetch_all(self.pool.pool())
+                .fetch_all(self.pool.reader_pool())
                 .await?,
         )
     }
@@ -150,7 +150,7 @@ impl TaskRepository for PgRepositories {
         let ids: Vec<&str> = tasks.iter().map(|t| t.task_id.as_str()).collect();
         let rows = sqlx::query(RECENT_ACTIVITY_FOR_TASKS)
             .bind(ids)
-            .fetch_all(self.pool.pool())
+            .fetch_all(self.pool.reader_pool())
             .await?;
         let mut by_id = std::collections::HashMap::with_capacity(rows.len());
         for row in rows {
@@ -197,7 +197,7 @@ impl TaskRepository for PgRepositories {
         Ok(
             sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id = $1)")
                 .bind(task_id)
-                .fetch_one(self.pool.pool())
+                .fetch_one(self.pool.reader_pool())
                 .await?,
         )
     }

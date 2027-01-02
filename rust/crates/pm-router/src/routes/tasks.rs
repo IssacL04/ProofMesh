@@ -10,7 +10,6 @@ use pm_service::auth::ReadRoute;
 
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds, parse_pairs, query_value};
-use crate::routes::json_response;
 use crate::traffic::Query;
 use crate::AppState;
 
@@ -236,9 +235,12 @@ async fn tree_read(
             if !matches!(query, TaskTreeQuery::Editor) {
                 add_reward_quotes(&state, &auth, &mut payload, now).await;
             }
-            state
-                .traffic
-                .apply(request.method(), &auth, cost, json_response(&payload))
+            state.traffic.apply(
+                request.method(),
+                &auth,
+                cost,
+                super::validated_json_response(&payload, request.headers()),
+            )
         }
         Err(error) => ApiError::from(error).into_response(),
     }
@@ -274,7 +276,7 @@ pub async fn node_detail(
                 request.method(),
                 &auth,
                 Query::TASK,
-                json_response(&payload),
+                super::validated_json_response(&payload, request.headers()),
             )
         }
         Err(error) => ApiError::from(error).into_response(),
@@ -321,14 +323,7 @@ pub async fn overview(
         .await
     {
         Ok(mut payload) => {
-            if add_reward_quotes(&state, &auth, &mut payload, now).await {
-                return state.traffic.apply(
-                    request.method(),
-                    &auth,
-                    Query::TASK,
-                    json_response(&payload),
-                );
-            }
+            let _ = add_reward_quotes(&state, &auth, &mut payload, now).await;
             // Keep summary and full validators distinct even when a task has no
             // pruned nodes and the caller cannot see merged source fields.
             state.traffic.apply(
@@ -437,7 +432,7 @@ pub async fn notes(
         .task_notes(&auth, now, &task_id, &query)
         .await
     {
-        Ok(payload) => json_response(&payload),
+        Ok(payload) => super::validated_json_response(&payload, request.headers()),
         Err(error) => ApiError::from(error).into_response(),
     }
 }

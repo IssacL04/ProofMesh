@@ -40,7 +40,7 @@ impl AccountAdminRepository for PgRepositories {
     async fn maintenance_enabled(&self) -> Result<bool, DataError> {
         let enabled: Option<i32> =
             sqlx::query_scalar("SELECT enabled FROM host_maintenance WHERE singleton = 1")
-                .fetch_optional(self.pool.pool())
+                .fetch_optional(self.pool.reader_pool())
                 .await?;
         Ok(enabled.unwrap_or(0) != 0)
     }
