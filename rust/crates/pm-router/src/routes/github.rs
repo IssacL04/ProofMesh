@@ -340,6 +340,12 @@ pub async fn device_poll(
 ) -> Result<Response, ApiError> {
     let flow = service(&state)?;
     same_origin(&state, &req)?;
+    if !super::account::allow_attempt(&state, &req) {
+        return Err(ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many device requests",
+        ));
+    }
     let input: PollDevice = super::account::read_json_body(req, 4096).await?;
     let reply = flow.device_poll(input.device_code, now_seconds()).await?;
     Ok(super::json_response(&reply))

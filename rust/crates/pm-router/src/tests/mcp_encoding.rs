@@ -244,3 +244,38 @@ async fn verification_jobs_do_not_inherit_the_mcp_codec() {
     assert_eq!(json(&body)["error"], "invalid JSON body");
     assert!(!headers.contains_key(header::CONTENT_ENCODING));
 }
+
+#[tokio::test]
+async fn api_json_responses_above_threshold_negotiate_gzip_without_compressing_errors() {
+    let router = build_router(state_with(&[RouteGroup::Runtime, RouteGroup::Health]));
+    let plain_req = Request::get("/api/runtime").body(Body::empty()).unwrap();
+    let (plain_status, plain_headers, plain_body) = call(router.clone(), plain_req).await;
+    assert_eq!(plain_status, StatusCode::OK);
+    assert!(!plain_headers.contains_key(header::CONTENT_ENCODING));
+    assert!(
+        plain_body.len() >= 512,
+        "expected /api/runtime payload >= 512B, got {}",
+        plain_body.len()
+    );
+
+    let gzip_req = Request::get("/api/runtime")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .body(Body::empty())
+        .unwrap();
+    let (status, headers, body) = call(router.clone(), gzip_req).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(headers[header::CONTENT_ENCODING], "gzip");
+    assert!(headers.contains_key(header::ETAG));
+    let mut decoded = Vec::new();
+    GzDecoder::new(&body[..]).read_to_end(&mut decoded).unwrap();
+    assert_eq!(decoded, plain_body);
+
+    // 401 errors must not be compressed.
+    let unauth_req = Request::get("/api/health")
+        .header(header::ACCEPT_ENCODING, "gzip")
+        .body(Body::empty())
+        .unwrap();
+    let (err_status, err_headers, _) = call(router, unauth_req).await;
+    assert_eq!(err_status, StatusCode::UNAUTHORIZED);
+    assert!(!err_headers.contains_key(header::CONTENT_ENCODING));
+}

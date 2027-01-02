@@ -199,11 +199,12 @@ impl Ledger {
         let bytes = size.unwrap_or(0);
         totals.bytes += bytes;
         if admitted {
-            let member = self.members.get_mut(&id).unwrap();
-            member.requests.tokens -= f64::from(query.cost);
-            // Match the per-principal admission cost. A known oversized body
-            // drains a full burst without blocking small reads on byte debt.
-            member.bytes.tokens -= member.bytes.burst_cost(bytes);
+            if let Some(member) = self.members.get_mut(&id) {
+                member.requests.tokens -= f64::from(query.cost);
+                // Match the per-principal admission cost. A known oversized body
+                // drains a full burst without blocking small reads on byte debt.
+                member.bytes.tokens -= member.bytes.burst_cost(bytes);
+            }
             self.record_egress(bytes);
         }
         (id, wait.ceil() as u64, admitted)

@@ -2,6 +2,7 @@ use super::*;
 use axum::extract::Request;
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
+use tower_http::compression::predicate::{Predicate, SizeAbove};
 use tower_http::compression::{CompressionLayer, CompressionLevel};
 
 mod retired_worker;
@@ -450,8 +451,21 @@ pub fn build_router(state: AppState) -> Router {
             );
     }
 
+    let api_compression = CompressionLayer::new()
+        .quality(CompressionLevel::Fastest)
+        .compress_when(SizeAbove::new(512).and(
+            |status: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions| {
+                status == StatusCode::OK
+                    && !headers.contains_key(header::CONTENT_ENCODING)
+                    && headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|ct| ct.starts_with("application/json"))
+            },
+        ));
     let middleware_state = state.clone();
     app.fallback(missing_route)
+        .layer(api_compression)
         .layer(from_fn_with_state(
             middleware_state,
             middleware::request_context,

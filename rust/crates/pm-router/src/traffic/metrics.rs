@@ -6,7 +6,12 @@ impl Traffic {
         if self.mode == TrafficMode::Off {
             return;
         }
-        let rows = self.ledger.lock().unwrap().totals.clone();
+        let rows = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .totals
+            .clone();
         if rows.is_empty() {
             return;
         }

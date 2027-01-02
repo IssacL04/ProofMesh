@@ -31,7 +31,7 @@ impl MemberOverrideIndex {
     }
 
     pub(crate) fn record(&self, digest: String, members: BTreeSet<String>) {
-        let mut recent = self.recent.write().expect("member override index");
+        let mut recent = self.recent.write().unwrap_or_else(|e| e.into_inner());
         let members = Arc::new(members);
         if let Some(entry) = recent.iter_mut().find(|(d, _)| *d == digest) {
             entry.1 = members;
@@ -51,7 +51,7 @@ impl MemberOverrideIndex {
         if tier_snapshot.member_count == 0 {
             return false;
         }
-        let recent = self.recent.read().expect("member override index");
+        let recent = self.recent.read().unwrap_or_else(|e| e.into_inner());
         match recent
             .iter()
             .rev()

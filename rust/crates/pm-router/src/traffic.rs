@@ -218,13 +218,17 @@ impl Traffic {
         } else {
             response.body().size_hint().exact()
         };
-        let (principal, wait, admitted) = self.ledger.lock().unwrap().charge(
-            principal.into(),
-            query,
-            size,
-            Instant::now(),
-            crate::now_seconds() as u64,
-        );
+        let (principal, wait, admitted) = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .charge(
+                principal.into(),
+                query,
+                size,
+                Instant::now(),
+                crate::now_seconds() as u64,
+            );
         if !admitted && self.mode == TrafficMode::Enforce {
             return rate_limit_response(wait);
         }
@@ -236,7 +240,7 @@ impl Traffic {
             return response.map(|body| {
                 Body::new(body.map_frame(move |frame| {
                     if let Some(data) = frame.data_ref() {
-                        let mut ledger = traffic.ledger.lock().unwrap();
+                        let mut ledger = traffic.ledger.lock().unwrap_or_else(|e| e.into_inner());
                         ledger.record_frame(
                             &principal,
                             query,
@@ -264,12 +268,16 @@ impl Traffic {
         if self.mode != TrafficMode::Enforce || method == Method::HEAD {
             return None;
         }
-        let wait = self.ledger.lock().unwrap().preflight(
-            principal.into(),
-            query,
-            Instant::now(),
-            crate::now_seconds() as u64,
-        );
+        let wait = self
+            .ledger
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .preflight(
+                principal.into(),
+                query,
+                Instant::now(),
+                crate::now_seconds() as u64,
+            );
         (wait > 0).then(|| rate_limit_response(wait))
     }
 }
