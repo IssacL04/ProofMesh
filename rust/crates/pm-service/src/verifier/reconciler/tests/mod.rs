@@ -8,6 +8,7 @@ use pm_domain::{
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+mod admission;
 mod auto_close;
 mod decomposition;
 mod delivery;
@@ -148,6 +149,8 @@ fn sample_dispatch(op: &str, sub: Option<&str>, digest: &str) -> McpProofDispatc
         proof_body: "by decide".into(),
         helpers: String::new(),
         imports: Some(vec!["Mathlib".into()]),
+        verifier_channel: pm_domain::VerifierChannel::Default,
+        modules: None,
         agent_id: "Ada:1".into(),
         member_id: "Ada".into(),
         authenticated_member: Some("Ada".into()),
@@ -176,6 +179,8 @@ fn sample_decomp_input(
             parent_node_id: "n-1".into(),
             agent_id: "Ada:1".into(),
             member_key: "Ada".into(),
+            authenticated_member: Some("Ada".into()),
+            authenticated_admin: false,
             lease_epoch: sub_id.map(|_| 2),
             expected_version: None,
             glue_proof:
@@ -274,5 +279,6 @@ fn sample_pending_job(
         result_json: None,
         created_at: 100.0,
         updated_at,
+        ..Default::default()
     }
 }

@@ -150,6 +150,8 @@ pub struct HostConfig {
     /// `None` when neither is set; setting only one is a configuration error.
     pub github_client_id: Option<String>,
     pub github_client_secret: Option<String>,
+    pub olean_cache_token: Option<String>,
+    pub olean_grants_per_hour: u32,
     pub public_dashboard: bool,
     pub host_token: Option<String>,
     pub member_tokens: Vec<StaticMemberToken>,
@@ -170,15 +172,22 @@ pub struct HostConfig {
     pub dispatch_guard_ttl: Option<Duration>,
     pub max_active_leases_per_member: Option<i64>,
     pub max_active_leases_per_planner: Option<i64>,
+    pub pmev_admission: bool,
+    pub pmev_max_member_large_inflight: i64,
+    pub pmev_max_global_dag_inflight: i64,
     pub release_after_submit: bool,
     pub planner_can_create_tasks: bool,
+    pub task_admission: pm_service::planner::AdmissionPolicy,
     pub scoring_mode: pm_service::points::ScoringMode,
     pub points_service_url: Option<String>,
     pub points_service_token: Option<String>,
     pub pmev_settlement_token: Option<String>,
     pub external_verifier: Option<ExternalVerifierConfig>,
     pub delivery_verifiers: Vec<(String, ExternalVerifierConfig)>,
+    pub verifier_stats_pools: BTreeMap<String, BTreeSet<String>>,
     pub verifier_quarantine_token: Option<String>,
+    pub verifier_router_terminal_token: Option<String>,
+    pub formal_compute: Option<pm_service::formal_compute::FormalComputeConfig>,
     pub multi_merge: Option<MultiMergeConfig>,
 }
 
@@ -555,6 +564,29 @@ impl HostConfig {
             lease_limit("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_MEMBER")?;
         let max_active_leases_per_planner =
             lease_limit("PROOFMESH_RUST_MAX_ACTIVE_LEASES_PER_PLANNER")?;
+        let pmev_inflight_limit = |key: &str, default: i64| -> Result<i64, String> {
+            let Some(raw) = lookup(key)
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty())
+            else {
+                return Ok(default);
+            };
+            let value = raw
+                .parse::<i64>()
+                .map_err(|error| format!("invalid {key} {raw:?}: {error}"))?;
+            if !(0..=1024).contains(&value) {
+                return Err(format!("{key} must be an integer between 0 and 1024"));
+            }
+            Ok(value)
+        };
+        let pmev_max_member_large_inflight = pmev_inflight_limit(
+            "PROOFMESH_PMEV_MAX_MEMBER_LARGE_INFLIGHT",
+            pm_domain::DEFAULT_PMEV_MAX_MEMBER_LARGE_INFLIGHT,
+        )?;
+        let pmev_max_global_dag_inflight = pmev_inflight_limit(
+            "PROOFMESH_PMEV_MAX_GLOBAL_DAG_INFLIGHT",
+            pm_domain::DEFAULT_PMEV_MAX_GLOBAL_DAG_INFLIGHT,
+        )?;
         let scoring_mode = match lookup("PROOFMESH_SCORING_MODE")
             .map(|v| v.trim().to_owned())
             .filter(|v| !v.is_empty())
@@ -597,9 +629,31 @@ impl HostConfig {
                 }
             },
         };
+        let mode = |key: &str| {
+            use pm_service::planner::AdmissionMode;
+            match lookup(key)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .as_deref()
+            {
+                None | Some("off") => Ok(AdmissionMode::Off),
+                Some("observe") => Ok(AdmissionMode::Observe),
+                Some("enforce") => Ok(AdmissionMode::Enforce),
+                _ => Err(format!("invalid {key}, expected off, observe or enforce")),
+            }
+        };
+        let task_admission = pm_service::planner::AdmissionPolicy {
+            well_formedness: mode("PROOFMESH_RUST_TASK_WELL_FORMEDNESS")?,
+            auto_proof: mode("PROOFMESH_RUST_TASK_AUTO_PROOF")?,
+        };
         let external_verifier = verifier::parse_external_verifier(&lookup)?;
         let verifier_quarantine_token =
             verifier::parse_verifier_quarantine_token(&lookup, external_verifier.as_ref())?;
+        let formal_compute = verifier::parse_formal_compute(
+            &lookup,
+            external_verifier.as_ref(),
+            verifier_quarantine_token.as_deref(),
+            database_url.is_some(),
+        )?;
         let multi_merge = verifier::parse_multi_merge_config(
             &lookup,
             external_verifier.as_ref(),
@@ -610,6 +664,14 @@ impl HostConfig {
             external_verifier.as_ref(),
             verifier_quarantine_token.as_deref(),
         )?;
+        let verifier_router_terminal_token = verifier::parse_router_terminal_token(
+            &lookup,
+            external_verifier.as_ref(),
+            &delivery_verifiers,
+            verifier_quarantine_token.as_deref(),
+        )?;
+        let verifier_stats_pools =
+            verifier::parse_stats_pools(&lookup, external_verifier.as_ref(), &delivery_verifiers)?;
         let background_tasks = match lookup("PROOFMESH_RUST_BACKGROUND_TASKS")
             .map(|value| value.trim().to_lowercase())
         {
@@ -685,6 +747,15 @@ impl HostConfig {
             github_origin,
             github_client_id,
             github_client_secret,
+            olean_cache_token: lookup("PROOFMESH_OLEAN_CACHE_TOKEN")
+                .map(|v| v.trim().to_owned())
+                .filter(|v| !v.is_empty()),
+            olean_grants_per_hour: lookup("PROOFMESH_OLEAN_GRANTS_PER_HOUR")
+                .unwrap_or_else(|| "30".into())
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=10000).contains(n))
+                .ok_or_else(|| "PROOFMESH_OLEAN_GRANTS_PER_HOUR must be in 1..=10000".to_owned())?,
             public_dashboard: match lookup("PROOFMESH_RUST_PUBLIC_DASHBOARD")
                 .map(|value| value.trim().to_lowercase())
             {
@@ -719,8 +790,12 @@ impl HostConfig {
             dispatch_guard_ttl,
             max_active_leases_per_member,
             max_active_leases_per_planner,
+            pmev_admission: flag(&lookup, "PROOFMESH_PMEV_ADMISSION"),
+            pmev_max_member_large_inflight,
+            pmev_max_global_dag_inflight,
             release_after_submit: flag(&lookup, "PROOFMESH_RUST_RELEASE_AFTER_SUBMIT"),
             planner_can_create_tasks,
+            task_admission,
             scoring_mode,
             points_service_url,
             points_service_token,
@@ -728,7 +803,10 @@ impl HostConfig {
                 .filter(|token| !token.trim().is_empty()),
             external_verifier,
             delivery_verifiers,
+            verifier_stats_pools,
             verifier_quarantine_token,
+            verifier_router_terminal_token,
+            formal_compute,
             multi_merge,
         })
     }

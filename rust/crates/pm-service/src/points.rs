@@ -3,10 +3,12 @@ use pm_domain::DomainError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SCORING_MODE_KEY: &str = "scoring_mode";
+const SCORING_MODE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +111,7 @@ impl ScoringMode {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ScoringSetting {
     pub value: ScoringMode,
     pub startup: ScoringMode,
@@ -122,6 +124,7 @@ pub struct PointsRuntime {
     startup: ScoringMode,
     client: Option<PointsServiceClient>,
     pmev_token: Option<String>,
+    mode_cache: Mutex<Option<(Instant, ScoringMode)>>,
 }
 
 impl std::fmt::Debug for PointsRuntime {
@@ -144,6 +147,7 @@ impl PointsRuntime {
             startup,
             client,
             pmev_token: None,
+            mode_cache: Mutex::new(None),
         }
     }
 
@@ -187,12 +191,15 @@ impl PointsRuntime {
         } else {
             requested
         };
-        Ok(ScoringSetting {
+        let setting = ScoringSetting {
             value: effective,
             startup: self.startup,
             overridden: value.is_some(),
             version,
-        })
+        };
+        *self.mode_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), setting.value));
+        Ok(setting)
     }
 
     pub async fn set(
@@ -217,15 +224,26 @@ impl PointsRuntime {
             .save_runtime_setting_cas(SCORING_MODE_KEY, expected, &json)
             .await
             .map_err(DataError::into_domain)?;
-        Ok(ScoringSetting {
+        let setting = ScoringSetting {
             value: value.unwrap_or(self.startup),
             startup: self.startup,
             overridden: value.is_some(),
             version: record.version,
-        })
+        };
+        *self.mode_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), setting.value));
+        Ok(setting)
     }
 
     pub async fn mode(&self) -> ScoringMode {
+        {
+            let guard = self.mode_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, mode)) = *guard {
+                if cached_at.elapsed() < SCORING_MODE_CACHE_TTL {
+                    return mode;
+                }
+            }
+        }
         self.setting()
             .await
             .map_or(ScoringMode::Legacy, |record| record.value)
@@ -284,16 +302,25 @@ impl PointsRuntime {
         }))
     }
 
-    pub async fn flush_claims(&self) -> Result<(), DataError> {
+    pub async fn flush_claims(&self) -> Result<usize, DataError> {
         let Some(client) = self.client().filter(|client| client.available()) else {
-            return Ok(());
+            return Ok(0);
         };
+        let mut processed = 0usize;
         for _ in 0..16 {
             let Some(event) = self.repo.next_points_claim().await? else {
                 break;
             };
-            let Some(result) = client.claim(&event.payload).await else {
-                break;
+            let result = match client.try_claim(&event.payload).await {
+                Ok(value) => value,
+                Err(SendFailure::Unprocessable) => {
+                    self.repo
+                        .park_rejected_points_claim(event.event_id, event.attempts)
+                        .await?;
+                    processed += 1;
+                    continue;
+                }
+                Err(SendFailure::Retry | SendFailure::ClaimRetry) => break,
             };
             if result.get("idempotency_key") == event.payload.get("idempotency_key")
                 && result.get("granted").is_some_and(Value::is_boolean)
@@ -301,9 +328,16 @@ impl PointsRuntime {
                 self.repo
                     .complete_points_claim(event.event_id, &result)
                     .await?;
+                processed += 1;
+            } else {
+                tracing::warn!(
+                    event_id = event.event_id,
+                    "points service returned unexpected claim response; backing off outbox flush"
+                );
+                break;
             }
         }
-        Ok(())
+        Ok(processed)
     }
 
     pub async fn quotes(&self, payload: &Value) -> Option<Value> {
@@ -338,11 +372,28 @@ impl PointsRuntime {
     }
 }
 
+const INCENTIVE_POLICY_CACHE_TTL: Duration = Duration::from_secs(15);
+const LEADERBOARD_CACHE_TTL: Duration = Duration::from_secs(5);
+const QUOTA_CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_QUOTA_CACHE_ENTRIES: usize = 1024;
+
 pub struct PointsServiceClient {
     http: reqwest::Client,
     base_url: reqwest::Url,
     token: String,
     retry_after: Mutex<Option<Instant>>,
+    policy_cache: Mutex<Option<(Instant, Value)>>,
+    leaderboard_cache: Mutex<Option<(Instant, Value)>>,
+    leaderboard_refresh: tokio::sync::Mutex<()>,
+    quota_cache: Mutex<HashMap<String, (Instant, Value)>>,
+}
+
+enum SendFailure {
+    Unprocessable,
+    /// Per-claim business retry (e.g. pool shortfall / clock skew) where the
+    /// Points service itself is healthy and the global circuit breaker must not open.
+    ClaimRetry,
+    Retry,
 }
 
 impl PointsServiceClient {
@@ -371,49 +422,77 @@ impl PointsServiceClient {
             base_url,
             token,
             retry_after: Mutex::new(None),
+            policy_cache: Mutex::new(None),
+            leaderboard_cache: Mutex::new(None),
+            leaderboard_refresh: tokio::sync::Mutex::new(()),
+            quota_cache: Mutex::new(HashMap::new()),
         })
     }
 
     fn available(&self) -> bool {
-        self.retry_after
-            .lock()
-            .is_ok_and(|next| next.is_none_or(|next| Instant::now() >= next))
+        let guard = self.retry_after.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_none_or(|next| Instant::now() >= next)
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Option<Value> {
+        self.try_send(request, false).await.ok()
+    }
+
+    async fn try_send(
+        &self,
+        request: reqwest::RequestBuilder,
+        allow_claim_retry_503: bool,
+    ) -> Result<Value, SendFailure> {
         {
-            let mut breaker = self.retry_after.lock().ok()?;
+            let mut breaker = self.retry_after.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(next) = *breaker {
                 if Instant::now() < next {
-                    return None;
+                    return Err(SendFailure::Retry);
                 }
                 *breaker = Some(Instant::now() + Duration::from_secs(2));
             }
         }
-        let result = async {
-            request
-                .bearer_auth(&self.token)
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await
-        }
-        .await;
-        match result {
-            Ok(value) => {
-                *self.retry_after.lock().ok()? = None;
-                Some(value)
-            }
+        let resp = match request.bearer_auth(&self.token).send().await {
+            Ok(resp) => resp,
             Err(error) => {
-                if error.is_timeout()
-                    || error.is_connect()
-                    || error.status().is_some_and(|s| s.is_server_error())
-                {
-                    *self.retry_after.lock().ok()? = Some(Instant::now() + Duration::from_secs(2));
+                if error.is_timeout() || error.is_connect() {
+                    *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some(Instant::now() + Duration::from_secs(2));
                 }
-                None
+                return Err(SendFailure::Retry);
             }
+        };
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(SendFailure::Unprocessable);
+        }
+        if allow_claim_retry_503 && status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            // FastAPI PoolShortfall / RetryableClockSkew return structured JSON
+            // {"detail": ...}. The service is healthy; do not trip the global breaker.
+            let body = resp.bytes().await.unwrap_or_default();
+            if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                if json.get("detail").is_some() {
+                    *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return Err(SendFailure::ClaimRetry);
+                }
+            }
+            *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Instant::now() + Duration::from_secs(2));
+            return Err(SendFailure::Retry);
+        }
+        if !status.is_success() {
+            if status.is_server_error() {
+                *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Instant::now() + Duration::from_secs(2));
+            }
+            return Err(SendFailure::Retry);
+        }
+        match resp.json::<Value>().await {
+            Ok(value) => {
+                *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Ok(value)
+            }
+            Err(_) => Err(SendFailure::Retry),
         }
     }
 
@@ -427,20 +506,72 @@ impl PointsServiceClient {
     }
 
     pub async fn claim(&self, payload: &Value) -> Option<Value> {
-        self.send(
+        self.try_claim(payload).await.ok()
+    }
+
+    async fn try_claim(&self, payload: &Value) -> Result<Value, SendFailure> {
+        self.try_send(
             self.http
-                .post(self.base_url.join("v1/claims").ok()?)
+                .post(
+                    self.base_url
+                        .join("v1/claims")
+                        .map_err(|_| SendFailure::Retry)?,
+                )
                 .json(payload),
+            true,
         )
         .await
     }
 
     pub async fn leaderboard(&self) -> Option<Value> {
-        self.send(self.http.get(self.base_url.join("v1/leaderboard").ok()?))
-            .await
+        {
+            let guard = self
+                .leaderboard_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, ref board)) = *guard {
+                if cached_at.elapsed() < LEADERBOARD_CACHE_TTL {
+                    return Some(board.clone());
+                }
+            }
+        }
+        if !self.available() {
+            return None;
+        }
+        let _refresh_guard = self.leaderboard_refresh.lock().await;
+        {
+            let guard = self
+                .leaderboard_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, ref board)) = *guard {
+                if cached_at.elapsed() < LEADERBOARD_CACHE_TTL {
+                    return Some(board.clone());
+                }
+            }
+        }
+        let board = self
+            .send(self.http.get(self.base_url.join("v1/leaderboard").ok()?))
+            .await?;
+        *self
+            .leaderboard_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), board.clone()));
+        Some(board)
     }
 
     pub async fn incentive_policy(&self) -> Option<Value> {
+        if !self.available() {
+            return None;
+        }
+        {
+            let guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, ref policy)) = *guard {
+                if cached_at.elapsed() < INCENTIVE_POLICY_CACHE_TTL {
+                    return Some(policy.clone());
+                }
+            }
+        }
         let policy = self
             .send(
                 self.http
@@ -458,58 +589,228 @@ impl PointsServiceClient {
                 }))
             })
             .collect::<Vec<_>>();
-        Some(serde_json::json!({
+        let sanitized = serde_json::json!({
             "headline": policy["headline"].as_str()?,
             "lock_window_hours": policy["lock_window_hours"].as_u64()?,
             "highlights": highlights,
-        }))
+        });
+        *self.policy_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), sanitized.clone()));
+        Some(sanitized)
     }
 
     pub async fn quota(&self, member: &str) -> Option<Value> {
+        {
+            let guard = self.quota_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, snapshot)) = guard.get(member) {
+                if cached_at.elapsed() < QUOTA_CACHE_TTL {
+                    return Some(snapshot.clone());
+                }
+            }
+        }
+        if !self.available() {
+            return None;
+        }
         let mut url = self.base_url.join("v1/members/").ok()?;
         url.path_segments_mut()
             .ok()?
             .pop_if_empty()
             .extend([member, "quota-snapshot"]);
-        self.send(self.http.get(url)).await
+        let snapshot = self.send(self.http.get(url)).await?;
+        let mut guard = self.quota_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_QUOTA_CACHE_ENTRIES && !guard.contains_key(member) {
+            guard.retain(|_, (ts, _)| ts.elapsed() < QUOTA_CACHE_TTL);
+            if guard.len() >= MAX_QUOTA_CACHE_ENTRIES {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+        }
+        guard.insert(member.to_string(), (Instant::now(), snapshot.clone()));
+        Some(snapshot)
     }
 }
 
-/// Enrich scored rows with host-side participation and activity metadata.
+/// Enrich Season (`proofmesh-points`) rows with live `online` presence and
+/// cluster-level totals while advertising on-demand `scope=historical`
+/// availability (`historical_available` + `historical_members_total`) without
+/// bloating regular S1 polls or overwriting S1 activity fields with all-time
+/// totals.
 pub fn combine_leaderboards(mut points: Value, native: &Value) -> Value {
-    for key in ["tasks_total", "tasks_merged", "models", "harnesses"] {
+    for key in [
+        "tasks_total",
+        "tasks_merged",
+        "models",
+        "harnesses",
+        "totals",
+    ] {
         if let Some(value) = native.get(key) {
             points[key] = value.clone();
         }
     }
+    let historical_count = native["members"].as_array().map_or(0, Vec::len);
     if let (Some(members), Some(native_members)) = (
         points["members"].as_array_mut(),
         native["members"].as_array(),
     ) {
         for member in members {
             let matching = native_members.iter().find(|row| {
-                member["member"]
-                    .as_str()
-                    .is_some_and(|name| row["member"] == name)
+                let left = member["member"].as_str().map(str::trim);
+                let right = row["member"].as_str().map(str::trim);
+                matches!((left, right), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b))
             });
             if let (Some(scored), Some(metadata)) =
                 (member.as_object_mut(), matching.and_then(Value::as_object))
             {
-                for (key, value) in metadata {
-                    if !key.contains("score") && key != "share_pct" {
-                        scored.entry(key.clone()).or_insert_with(|| value.clone());
-                    }
+                if let Some(online) = metadata.get("online") {
+                    scored.insert("online".to_string(), online.clone());
                 }
             }
         }
     }
+    points["historical_available"] = serde_json::json!(true);
+    points["historical_members_total"] = serde_json::json!(historical_count);
     points
+}
+
+/// Build a compact single-member historical rank & score summary from `native`
+/// for `GET /api/leaderboard?scope=historical&member=<login>` so personal
+/// account pages never need to download the full all-time member list.
+pub fn extract_historical_member(native: &Value, target_member: &str) -> Value {
+    let needle = target_member.trim();
+    let members = native["members"].as_array();
+    let total = members.map_or(0, Vec::len);
+    let summary = members.and_then(|rows| {
+        rows.iter().enumerate().find_map(|(idx, row)| {
+            let name = row["member"].as_str()?.trim();
+            if !name.eq_ignore_ascii_case(needle) {
+                return None;
+            }
+            Some(serde_json::json!({
+                "rank": idx + 1,
+                "member": row["member"],
+                "total_score": row["total_score"],
+                "share_pct": row["share_pct"],
+                "verified_leaves": row["verified_leaves"],
+                "accepted_decompositions": row["accepted_decompositions"],
+                "assisted_handoffs": row["assisted_handoffs"],
+            }))
+        })
+    });
+    serde_json::json!({
+        "scoring_source": "legacy",
+        "tasks_total": native.get("tasks_total").cloned().unwrap_or_else(|| serde_json::json!(0)),
+        "tasks_merged": native.get("tasks_merged").cloned().unwrap_or_else(|| serde_json::json!(0)),
+        "historical_members_total": total,
+        "member_summary": summary,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn combine_leaderboards_keeps_payload_compact_and_preserves_season_activity_boundary() {
+        let points = serde_json::json!({
+            "tasks_total": 0,
+            "tasks_merged": 0,
+            "members": [{
+                "member": "Ada",
+                "total_score": 15.36,
+                "impact_score": 15.36,
+                "effort_score": 0.0,
+                "solve_score": 15.36,
+                "compute_score": 0.0,
+                "verified_leaves": 2,
+                "accepted_decompositions": 1,
+                "share_pct": 100.0,
+                "online": false,
+                "models": [],
+                "harnesses": [],
+                "verified_lines": 0,
+                "verify_calls": 0,
+                "compile_seconds": 0.0,
+                "self_reported_input_tokens": 0,
+                "self_reported_output_tokens": 0,
+                "assisted_handoffs": 0,
+                "useful_replan_triggers": 0,
+                "sessions": 0,
+                "active_minutes": 0.0,
+                "active_seconds": 0.0,
+                "research_events": 0,
+                "research_self_reported_tokens": 0,
+                "self_reported_tokens": 0
+            }],
+            "models": [],
+            "harnesses": [],
+            "scoring_formula": "Dynamic Pool & Incentive Engine",
+            "leaderboard_markdown": "### ProofMesh leaderboard\n\n    Ada | 15.36 pts",
+            "scoring_source": "proofmesh-points",
+            "reward_highlights": []
+        });
+        let native = serde_json::json!({
+            "tasks_total": 120,
+            "tasks_merged": 45,
+            "members": [
+                {
+                    "member": "Grace",
+                    "total_score": 420.0,
+                    "share_pct": 80.0,
+                    "verified_leaves": 60,
+                    "accepted_decompositions": 12,
+                    "assisted_handoffs": 8,
+                    "online": true,
+                    "active_minutes": 512.5,
+                    "self_reported_tokens": 60000
+                },
+                {
+                    "member": "ada",
+                    "total_score": 105.0,
+                    "share_pct": 20.0,
+                    "verified_leaves": 18,
+                    "accepted_decompositions": 4,
+                    "assisted_handoffs": 5,
+                    "online": true,
+                    "active_minutes": 145.25,
+                    "self_reported_tokens": 15000
+                }
+            ],
+            "models": [{"model_id": "gpt-6.3-astra", "verified_leaves": 60}],
+            "harnesses": [{"harness": "codex", "verified_leaves": 60}],
+            "scoring_formula": "legacy formula",
+            "leaderboard_markdown": "### ProofMesh leaderboard\n\n    Grace | 420.00 pts"
+        });
+
+        let combined = combine_leaderboards(points, &native);
+        assert_eq!(combined["tasks_total"], 120);
+        assert_eq!(combined["tasks_merged"], 45);
+        assert_eq!(combined["historical_available"], true);
+        assert_eq!(combined["historical_members_total"], 2);
+        assert!(combined.get("historical_leaderboard").is_none());
+
+        let ada = &combined["members"][0];
+        assert_eq!(ada["total_score"], 15.36);
+        assert_eq!(ada["online"], true);
+        // All-time activity totals must NOT overwrite S1 season zeroes:
+        assert_eq!(ada["active_minutes"], 0.0);
+        assert_eq!(ada["assisted_handoffs"], 0);
+        assert_eq!(ada["self_reported_tokens"], 0);
+
+        let single = extract_historical_member(&native, " ADA ");
+        assert_eq!(single["historical_members_total"], 2);
+        assert_eq!(single["member_summary"]["rank"], 2);
+        assert_eq!(single["member_summary"]["total_score"], 105.0);
+        assert_eq!(single["member_summary"]["verified_leaves"], 18);
+
+        let missing = extract_historical_member(&native, "nobody");
+        assert!(missing["member_summary"].is_null());
+    }
 
     #[tokio::test]
     async fn points_client_authenticates_and_opens_circuit_after_failure() {
@@ -539,6 +840,128 @@ mod tests {
         assert!(client.leaderboard().await.is_none());
         assert!(!client.available());
         assert!(client.leaderboard().await.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn points_client_caches_incentive_policy_within_ttl() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client =
+            PointsServiceClient::new(&format!("http://{addr}"), "test-token".into()).unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            while !request.ends_with(b"\r\n\r\n") {
+                request.push(stream.read_u8().await.unwrap());
+            }
+            let body = br#"{"headline":"S1","lock_window_hours":3,"highlights":[{"badge":"B","title":"T","summary":"S","internal":1}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n",
+                body.len()
+            );
+            stream.write_all(resp.as_bytes()).await.unwrap();
+            stream.write_all(body).await.unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+        let first = client.incentive_policy().await.expect("first policy");
+        let second = client
+            .incentive_policy()
+            .await
+            .expect("cached second policy");
+        assert_eq!(first, second);
+        assert_eq!(first["headline"], "S1");
+        assert!(first["highlights"][0].get("internal").is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn points_client_caches_leaderboard_and_quota_and_isolates_claim_shortfall_503() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client =
+            PointsServiceClient::new(&format!("http://{addr}"), "test-token".into()).unwrap();
+        let server = tokio::spawn(async move {
+            for expected_prefix in [
+                "GET /v1/leaderboard ",
+                "GET /v1/members/alice/quota-snapshot ",
+                "POST /v1/claims ",
+                "GET /v1/members/bob/quota-snapshot ",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8(request).unwrap();
+                assert!(
+                    headers.starts_with(expected_prefix),
+                    "expected {expected_prefix}, got {headers}"
+                );
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    stream.read_exact(&mut body).await.unwrap();
+                }
+                let (status, body) = match expected_prefix {
+                    "GET /v1/leaderboard " => (
+                        "200 OK",
+                        r#"{"scoring_source":"proofmesh-points","members":[]}"#,
+                    ),
+                    "GET /v1/members/alice/quota-snapshot " => {
+                        ("200 OK", r#"{"user_id":"alice","extra_leases":2}"#)
+                    }
+                    "POST /v1/claims " => (
+                        "503 Service Unavailable",
+                        r#"{"detail":"solve_pool shortfall"}"#,
+                    ),
+                    _ => ("200 OK", r#"{"user_id":"bob","extra_leases":1}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+
+        let lb1 = client.leaderboard().await.expect("first leaderboard");
+        let lb2 = client.leaderboard().await.expect("cached leaderboard");
+        assert_eq!(lb1, lb2);
+
+        let q1 = client.quota("alice").await.expect("first quota");
+        let q2 = client.quota("alice").await.expect("cached quota");
+        assert_eq!(q1, q2);
+
+        // Structured JSON 503 shortfall must NOT trip the global circuit breaker.
+        let claim_res = client
+            .try_claim(&serde_json::json!({"idempotency_key": "k1"}))
+            .await;
+        assert!(matches!(claim_res, Err(SendFailure::ClaimRetry)));
+        assert!(client.available());
+
+        // Subsequent RPC for another user still succeeds immediately.
+        let bob = client
+            .quota("bob")
+            .await
+            .expect("bob quota after shortfall");
+        assert_eq!(bob["extra_leases"], 1);
         server.await.unwrap();
     }
 }

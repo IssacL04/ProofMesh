@@ -420,7 +420,11 @@ where
         now: f64,
     ) -> Result<ProverInstancesSnapshot, DomainError> {
         let member = require_member_id(auth)?;
-        self.provers.snapshot(member, activity, now).await
+        let mut snapshot = self.provers.snapshot(member, activity, now).await?;
+        if activity {
+            snapshot.pat_pings = self.registry.live.pat_pings(member, now);
+        }
+        Ok(snapshot)
     }
 
     async fn prover_configure(
@@ -544,7 +548,9 @@ where
         now: f64,
     ) -> Result<Value, DomainError> {
         require_admin_role(auth)?;
-        self.github.manage_github(body, now).await
+        self.github
+            .manage_github_as(auth.member_id.as_deref().unwrap_or("host"), body, now)
+            .await
     }
 
     async fn list_member_tokens(
@@ -768,7 +774,10 @@ pub async fn verify_startup_schema_migrations<R: SchemaMigrationRepository>(
 }
 
 struct WiredServices {
+    planner_flow: Option<Arc<pm_service::planner_flow::PlannerFlow>>,
+    profiles: Option<Arc<pm_service::profiles::ProfileService>>,
     points: Option<Arc<pm_service::points::PointsRuntime>>,
+    olean: Option<Arc<pm_service::olean::OleanService>>,
     projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     web: Option<Arc<dyn WebFlow>>,
     read: Arc<dyn ReadService>,
@@ -778,6 +787,7 @@ struct WiredServices {
     planner: Option<Arc<dyn PlannerControlService>>,
     settings: Option<Arc<dyn SettingsControlService>>,
     multi_merge: Option<pm_service::verifier::MultiMergeService>,
+    formal_compute: Option<Arc<dyn pm_service::formal_compute::FormalComputeApi>>,
     background: BackgroundTasks,
 }
 

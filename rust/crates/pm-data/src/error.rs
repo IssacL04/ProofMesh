@@ -4,10 +4,16 @@ use thiserror::Error;
 /// Structured storage-layer error mapped into `DomainError` at the service boundary.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum DataError {
+    #[error("PLANNER_APPLY_COOLDOWN")]
+    PlannerCooldown(i64),
+    #[error("FEEDBACK_RATE_LIMITED")]
+    FeedbackLimit,
     #[error("not found: {0}")]
     NotFound(String),
     #[error("conflict: {0}")]
     Conflict(String),
+    #[error("{0}")]
+    TooManyRequests(String),
     #[error(
         "RECLAIM_COOLDOWN: this member can reclaim after {0} seconds or claim another node now"
     )]
@@ -31,9 +37,12 @@ pub enum DataError {
 impl DataError {
     pub fn into_domain(self) -> DomainError {
         match self {
+            Self::PlannerCooldown(until) => DomainError::PlannerCooldown(until),
+            Self::FeedbackLimit => DomainError::FeedbackLimit,
             Self::InvalidGitHubSession => DomainError::Unauthorized("GitHub login required".into()),
             Self::NotFound(msg) => DomainError::NotFound(msg),
             Self::Conflict(msg) => DomainError::Conflict(msg),
+            Self::TooManyRequests(msg) => DomainError::TooManyRequests(msg),
             Self::ReclaimCooldown(_) => DomainError::Conflict(self.to_string()),
             Self::InvalidInput(msg) => DomainError::BadRequest(msg),
             Self::Forbidden(msg) => DomainError::Forbidden(msg),

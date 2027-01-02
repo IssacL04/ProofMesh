@@ -10,7 +10,9 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+mod automatic_revocation;
 mod dispatch_claim;
+mod task_discovery;
 
 async fn catalog_mcp(repo: PgRepositories) -> McpService<PgRepositories> {
     catalog_mcp_with_config(repo, McpConfig::default()).await

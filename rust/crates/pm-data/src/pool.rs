@@ -322,12 +322,12 @@ impl PgPoolHandle {
         }
         Ok(conn)
     }
+    pub fn reader_pool(&self) -> &PgPool {
+        self.read_pool.as_ref().unwrap_or(&self.pool)
+    }
+
     pub async fn health_check(&self) -> Result<(), DataError> {
-        let mut tx = self
-            .begin_transaction(&self.pool, Some(READ_ONLY_BEGIN))
-            .await?;
-        sqlx::query("SELECT 1").execute(&mut *tx).await?;
-        tx.commit().await?;
+        sqlx::query("SELECT 1").execute(&self.pool).await?;
         Ok(())
     }
     pub async fn begin_read_only(&self) -> Result<Transaction<'_, Postgres>, DataError> {
@@ -339,6 +339,15 @@ impl PgPoolHandle {
     }
     pub async fn begin_read_write(&self) -> Result<Transaction<'_, Postgres>, DataError> {
         self.begin_transaction(&self.pool, None).await
+    }
+
+    /// Each statement after a lock wait must see the latest committed
+    /// settings and grants, even when the database default is stricter.
+    pub(crate) async fn begin_read_committed(
+        &self,
+    ) -> Result<Transaction<'_, Postgres>, DataError> {
+        self.begin_transaction(&self.pool, Some("BEGIN ISOLATION LEVEL READ COMMITTED"))
+            .await
     }
 
     async fn begin_transaction(

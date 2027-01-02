@@ -1,6 +1,30 @@
 use super::*;
 use sqlx::{postgres::PgRow, Row};
 
+// Force release can clear a retained lease before the first-proof sweeper
+// runs. Keep those nodes and expired retained leases out of OPEN on all read
+// paths, just like dispatch. Catalogue scans supply expiry via an indexed CTE.
+macro_rules! visible_node_status {
+    ($table:literal, $expired:literal) => {
+        concat!(
+            "CASE WHEN ",
+            $table,
+            ".status = 'OPEN' OR (",
+            $table,
+            ".status = 'LEASED' AND ",
+            $expired,
+            ") THEN
+                 CASE WHEN EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=",
+            $table,
+            ".node_id) THEN 'STAGED' ELSE 'OPEN' END
+             ELSE ",
+            $table,
+            ".status END"
+        )
+    };
+}
+pub(super) use visible_node_status;
+
 pub(super) trait DecodeRow: Sized {
     fn decode(row: &PgRow) -> Result<Self, DataError>;
 }
@@ -136,6 +160,8 @@ impl DecodeRow for RecentCompletionRecord {
 impl DecodeRow for TaskSummaryRecord {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
         Ok(Self {
+            parent_task_id: row.try_get("parent_task_id")?,
+            catalogue_archived: row.try_get("catalogue_archived")?,
             task_id: row.try_get("task_id")?,
             module_name: row.try_get("module_name")?,
             status: row.try_get("status")?,
@@ -193,7 +219,7 @@ impl DecodeRow for NodeDetailRecord {
             node_id: row.try_get("node_id")?,
             version: row.try_get("version")?,
             status: row.try_get("status")?,
-            planner_guidance: row.try_get("planner_guidance")?,
+            planner_guidance: pm_domain::visible_guidance(row.try_get("planner_guidance")?),
             pause_reason: row.try_get("pause_reason")?,
             pause_category: row.try_get("pause_category")?,
             imports: strings(row, "imports")?,
@@ -264,6 +290,8 @@ pub(super) fn dispatch_node(
         preferred_tier: row.try_get("preferred_tier")?,
         version: row.try_get("version")?,
         dispatch_paused: row.try_get::<i32, _>("dispatch_paused")? != 0,
+        lease_epoch: row.try_get("lease_epoch")?,
+        open_seconds: row.try_get("open_seconds")?,
         has_checkpoint: row.try_get("has_checkpoint")?,
         ..Default::default()
     };
@@ -276,13 +304,35 @@ pub(super) fn dispatch_node(
     }
     Ok(node)
 }
+fn parse_skeleton_result_json(raw: Option<&str>) -> (serde_json::Value, Option<String>) {
+    let Some(parsed) = raw.and_then(|doc| serde_json::from_str::<serde_json::Value>(doc).ok())
+    else {
+        return (serde_json::Value::Array(Vec::new()), None);
+    };
+    let holes = parsed
+        .get("holes")
+        .filter(|v| v.is_array())
+        .or_else(|| parsed.get("children").filter(|v| v.is_array()))
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Array(Vec::new()));
+    let author_tier = match parsed.get("author_tier") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(s)) => Some(s.clone()),
+        Some(serde_json::Value::Bool(b)) => Some(if *b { "true".into() } else { "false".into() }),
+        Some(other) => Some(other.to_string()),
+    };
+    (holes, author_tier)
+}
+
 impl DecodeRow for SkeletonHoleReceipt {
     fn decode(row: &PgRow) -> Result<Self, DataError> {
+        let raw_json: Option<&str> = row.try_get("result_json")?;
+        let (holes, author_tier) = parse_skeleton_result_json(raw_json);
         Ok(Self {
-            author_tier: row.try_get("author_tier")?,
+            author_tier,
             model_id: row.try_get("model_id")?,
             member_key: row.try_get("member_key")?,
-            holes: row.try_get("holes")?,
+            holes,
         })
     }
 }
@@ -336,5 +386,29 @@ impl DecodeRow for ProverInstanceRecord {
             issuer_hash: row.try_get("issuer_hash")?,
             last_seen_at: row.try_get("last_seen_at")?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_skeleton_result_json;
+    use serde_json::json;
+
+    #[test]
+    fn skeleton_result_json_matches_sql_holes_children_and_tier_fallbacks() {
+        let (holes, tier) = parse_skeleton_result_json(Some(
+            r#"{"holes":[{"node_id":"h1"}],"children":[{"node_id":"c1"}],"author_tier":"S"}"#,
+        ));
+        assert_eq!(holes, json!([{"node_id": "h1"}]));
+        assert_eq!(tier.as_deref(), Some("S"));
+
+        let (fallback, bool_tier) = parse_skeleton_result_json(Some(
+            r#"{"holes":"not-array","children":[{"node_id":"c2"}],"author_tier":true}"#,
+        ));
+        assert_eq!(fallback, json!([{"node_id": "c2"}]));
+        assert_eq!(bool_tier.as_deref(), Some("true"));
+
+        assert_eq!(parse_skeleton_result_json(Some("{bad")), (json!([]), None));
+        assert_eq!(parse_skeleton_result_json(None), (json!([]), None));
     }
 }

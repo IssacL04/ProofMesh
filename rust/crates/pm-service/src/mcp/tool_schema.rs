@@ -6,8 +6,8 @@ use super::catalog::{FAILURE_CLASSES, NOTE_KINDS};
 use super::skeleton::{MAX_PROOF_BYTES, MAX_SKELETON_BYTES};
 use super::{McpSession, MAX_COMPILER_OBSERVATION_BYTES, MAX_QUERY_BYTES, MAX_TOKEN_COUNT};
 use pm_domain::{
-    DISPATCH_PAUSE_CATEGORIES, MAX_COUNT_BOUND, MAX_COUNT_EVIDENCE_BYTES, MODEL_TIERS,
-    NODE_DIFFICULTIES,
+    DISPATCH_PAUSE_CATEGORIES, MAX_COUNT_BOUND, MAX_COUNT_EVIDENCE_BYTES, MAX_PMEV_DAG_MODULES,
+    MAX_PMEV_MODULE_SOURCE_BYTES, MAX_PMEV_SINGLE_FILE_BYTES, MODEL_TIERS, NODE_DIFFICULTIES,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -77,13 +77,58 @@ fn clearable_tier() -> Value {
     json!({"type":"string","enum":tiers})
 }
 
+fn pmev_proof() -> Value {
+    let mut schema = bounded(MAX_PMEV_SINGLE_FILE_BYTES);
+    schema["description"] = json!(format!(
+        "Single-file proofs and the assembled source including helpers and dependencies must fit in \
+         {MAX_PROOF_BYTES} UTF-8 bytes on 'default' or {MAX_PMEV_SINGLE_FILE_BYTES} UTF-8 bytes on 'pmev'. \
+         The verifier may impose a lower limit. For single-file PMEV drafts and final proofs, \
+         the assembled theorem signature including dependency binders must fit in {} UTF-8 bytes (16 KiB). \
+         With `modules`, proof_body is optional and counts toward the 16 MiB total, \
+         with a limit of {MAX_PMEV_MODULE_SOURCE_BYTES} UTF-8 bytes.",
+        pm_domain::MAX_PMEV_SIGNATURE_BYTES
+    ));
+    schema
+}
+
+fn pmev_helpers() -> Value {
+    json!({"type":"string","maxLength":MAX_PMEV_SINGLE_FILE_BYTES,
+           "description":format!("Node-local Lean declarations count toward the single-file source limit of {MAX_PROOF_BYTES} UTF-8 bytes on 'default' or {MAX_PMEV_SINGLE_FILE_BYTES} UTF-8 bytes on 'pmev'. Omit when using multi-file `modules`.")})
+}
+
+fn pmev_dag_modules() -> Value {
+    json!({
+        "type":"array",
+        "minItems":1,
+        "maxItems":MAX_PMEV_DAG_MODULES,
+        "description":"Draft only. Optional Mode-M multi-file modules (1–64 modules, <= 4 MiB each, <= 16 MiB total, <= 2 MiB total definitions; requires or defaults to verifier_channel='pmev'). Top-of-file `import` lines are stripped and routed automatically into `deps` / `imports`, and Host seals the root theorem against the claimed node's frozen statement.",
+        "items":{
+            "type":"object",
+            "required":["code"],
+            "additionalProperties":false,
+            "properties":{
+                "module_name":module_name(),
+                "path":{"type":"string","minLength":1,"maxLength":256,"description":"Alternative to module_name (e.g. 'GrayWork/LemmaA.lean' -> 'GrayWork.LemmaA')."},
+                "role":{"type":"string","enum":["definitions","proof"]},
+                "code":bounded(MAX_PMEV_MODULE_SOURCE_BYTES),
+                "imports":modules(),
+                "deps":modules(),
+                "signatures":strings(),
+                "is_root":{"type":"boolean"}
+            }
+        }
+    })
+}
+
 fn proof() -> Value {
-    bounded(MAX_PROOF_BYTES)
+    let mut schema = bounded(MAX_PROOF_BYTES);
+    schema["description"] = json!(format!("Up to {MAX_PROOF_BYTES} UTF-8 bytes. The assembled single-node source, including helpers, must also fit in 2 MiB."));
+    schema
 }
 
 fn helpers() -> Value {
     json!({"type":"string","maxLength":MAX_PROOF_BYTES,
-           "description":"Node-local Lean declarations. Use plain theorem or lemma names. External verification rejects private, protected, mutual, export, standalone scoped and global instances. Use open scoped or local instance where needed."})
+           "description":format!("Node-local Lean declarations, up to {MAX_PROOF_BYTES} UTF-8 bytes. Use plain theorem or lemma names. External verification rejects private, protected, mutual, export, standalone scoped and global instances. Use open scoped or local instance where needed.")})
 }
 
 fn epoch() -> Value {
@@ -125,7 +170,12 @@ pub(super) fn definition(name: &str, session: &McpSession) -> Value {
     let is_planner =
         matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
     let can_create_tasks = session.can_create_tasks();
-    let (description, required, mut properties) = contract(name, is_planner, can_create_tasks);
+    let (description, required, mut properties) = contract(
+        name,
+        is_planner,
+        can_create_tasks,
+        session.prover_task_discovery(),
+    );
     let mut required = required.to_vec();
 
     // resolve_agent_id supplies the authenticated identity. An unbound host
@@ -160,7 +210,7 @@ pub(super) fn definition_for_mode(name: &str, session: &McpSession, reward_mode:
         let reward = match name {
             "list_work" | "inspect_task" => " Reward quotes identify HIGH_BOUNTY nodes. The 3-hour lock deadline is reward_quote.expires_at. Compare it with reward_quote_as_of (Unix seconds) to calculate remaining time when provided.",
             "claim_node" => " A successful claim can confirm a 3-hour personal reward quote. Use reward_quote.expires_at and reward_quote_as_of (Unix seconds) to calculate remaining time.",
-            "submit_proof" => " Reward settlement follows successful verification. Prioritize HIGH_BOUNTY nodes when choosing future work.",
+            "submit_proof" => " Reward settlement follows successful verification of a final proof only. Prioritize HIGH_BOUNTY nodes when choosing future work.",
             _ => "",
         };
         if !reward.is_empty() {
@@ -174,7 +224,7 @@ pub(super) fn definition_for_mode(name: &str, session: &McpSession, reward_mode:
 /// O(1) cached 16-hex SHA-256 fingerprint of the `tools/list` schema visible
 /// to `session`, keyed across all schema-affecting booleans (`C-014`).
 pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) -> &'static str {
-    static CACHE: [OnceLock<String>; 32] = [const { OnceLock::new() }; 32];
+    static CACHE: [OnceLock<String>; 64] = [const { OnceLock::new() }; 64];
     let is_planner =
         matches!(session.discovery_role(), "planner" | "admin") && !session.is_instance();
     let can_create = session.can_create_tasks();
@@ -184,7 +234,8 @@ pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) ->
         | (usize::from(can_create) << 1)
         | (usize::from(unbound) << 2)
         | (usize::from(approve_replan) << 3)
-        | (usize::from(reward_mode) << 4);
+        | (usize::from(reward_mode) << 4)
+        | (usize::from(session.prover_task_discovery()) << 5);
     CACHE[idx]
         .get_or_init(|| {
             let role = if session.is_instance() {
@@ -203,15 +254,23 @@ pub(super) fn tools_hash_for_session(session: &McpSession, reward_mode: bool) ->
         .as_str()
 }
 
-fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
+fn contract(
+    name: &str,
+    is_planner: bool,
+    can_create_tasks: bool,
+    prover_task_discovery: bool,
+) -> Contract {
     match name {
         "claim_node" => (
-            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. After release, RECLAIM_COOLDOWN gives the last member a retry delay in seconds. Auto-claim skips cooling nodes and returns retry_after_seconds if none can be claimed during cooldown. Only planners can force a takeover or override lease duration.",
+            "Lease a specific node (when node_id is provided) or auto-claim the next eligible open node (when node_id is omitted). To check for an existing draft or note before claiming, see has_checkpoint in list_work(view='open_nodes'). Auto-claim intersects task_id and task_ids, requires every required_tags entry, skips exclude_task_ids, and optionally filters by ready_only, difficulty, max_lease_epoch (before claiming) and max_failures (consecutive LOCAL_STUCK reports on this version). These filters do not apply to targeted claims. caller_readable=false means a job is private; use shared checkpoints or notes instead. preferred_task_id is a soft preference. If model_id is omitted, the claim uses U tier. C/U claims require a version-1, non-hard hole from a higher-tier skeleton receipt. After release, RECLAIM_COOLDOWN gives the last member a retry delay in seconds. Auto-claim skips cooling nodes and returns retry_after_seconds if none can be claimed during cooldown. Only planners can force a takeover or override lease duration.",
             &[],
             json!({
                 "node_id":nonempty(), "task_ids":strings(), "task_id":nonempty(),
                 "required_tags":strings(), "exclude_task_ids":strings(),
                 "preferred_task_id":nonempty(), "ready_only":{"type":"boolean","default":false},
+                "difficulty":{"type":"string","enum":["chore","normal","hard"]},
+                "max_failures":{"type":"integer","minimum":0,"description":"Maximum consecutive LOCAL_STUCK reports on this version."},
+                "max_lease_epoch":{"type":"integer","minimum":0,"maximum":2147483647},
                 "agent_id":nonempty(), "model_id":model_id(),
                 "model_family":{"type":"string","maxLength":96},
                 "harness":{"type":"string","maxLength":64},
@@ -219,15 +278,16 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "force_takeover":{"type":"boolean","default":false},
                 "lease_ttl_seconds":lease_duration(),
                 "available_minutes":{"type":"integer","minimum":1,"maximum":10080,"description":"Hard session duration in minutes, including renewals."},
-                "max_verify_attempts":{"type":"integer","minimum":1,"maximum":10000,"description":"Maximum draft checks for this lease. Final submissions do not use this quota."},
+                "max_verify_attempts":{"type":"integer","minimum":1,"maximum":10000,"description":"Shared maximum for draft and refutation checks on this lease. Final submissions do not use this quota."},
             }),
         ),
         "manage_lease" => (
-            "Renew or inspect a node lease (renew/status with node_id), or list active leases (list). For an acknowledged final proof use release_after_submit with job_id when can_release_after_submit is true. This frees capacity and keeps the node locked. When enabled, request_preemption and execute_preemption require node_id and the same Prover agent. Supply current model_id and harness on both calls. Both check claim_node eligibility (omitted model uses U). Execute within [grace_until, claim_until] to start the new lease with the supplied attribution and budgets.",
+            "Renew or inspect a node lease (renew/status with node_id), or list active leases (list). Before submission, release with node_id preserves the current checkpoint. Pass the claimed lease_epoch to guard against stale calls. Optional agent_id and version, no submission_id or content. For an acknowledged final proof use release_after_submit with job_id when can_release_after_submit is true. This frees capacity and keeps the node locked. When enabled, request_preemption and execute_preemption require node_id and the same Prover agent. Supply current model_id and harness on both calls. Both check claim_node eligibility (omitted model uses U). Execute within [grace_until, claim_until] to start the new lease with the supplied attribution and budgets.",
             &["action"],
             json!({
-                "action":{"type":"string","enum":["renew","status","list","release_after_submit","request_preemption","execute_preemption"]},
+                "action":{"type":"string","enum":["renew","status","list","release","release_after_submit","request_preemption","execute_preemption"]},
                 "job_id":nonempty(),
+                "version":epoch(),
                 "node_id":nonempty(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "lease_ttl_seconds":lease_duration(), "member_id":nonempty(),
                 "available_minutes":{"type":"integer","minimum":1,"maximum":10080},
@@ -238,55 +298,70 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "submit_proof" => (
-            "Submit a final proof (mode='final', default) or queue a draft check without finalizing (mode='draft'). Token counts require mode='final'. Poll get_verification_job for the result.",
-            &["node_id","proof_body"],
+            "Submit a final proof (mode='final', default) or queue a draft check without finalizing (mode='draft'). Supply proof_body for single-file proofs. Only drafts may supply modules instead. To check the negation of the entire frozen statement, use mode='refutation' with lease_epoch, submission_id and a complete 'by' proof, without helpers, imports or token counts. This is review evidence only and never finalizes the node. Token counts require mode='final'. Poll get_verification_job for the result.",
+            &["node_id"],
             json!({
-                "mode":{"type":"string","enum":["final","draft"],"default":"final"},
+                "mode":{"type":"string","enum":["final","draft","refutation"],"default":"final"},
+                "verifier_channel":{"type":"string","enum":["default","pmev"],"default":"default",
+                    "description":"Verification channel: 'default' (2 MiB single-file) or 'pmev' (grayscale 8 MiB single-file or draft-only multi-file Mode-M `modules` DAG). Automatically defaults to 'pmev' when `modules` is provided."},
+                "modules":pmev_dag_modules(),
                 "auto_narrow_init":{"type":"boolean","default":false,
                     "description":"Draft only, omit imports. Try implicit Init for simple inherited Mathlib proofs. Check import_hint and the draft result. No automatic retry. Use imports: [] explicitly to repeat an Init-only check."},
-                "node_id":nonempty(), "proof_body":proof(), "helpers":helpers(),
+                "node_id":nonempty(), "proof_body":pmev_proof(), "helpers":pmev_helpers(),
                 "imports":modules(), "agent_id":nonempty(), "lease_epoch":epoch(),
                 "submission_id":submission_id(),
             }),
         ),
         "get_verification_job" => (
-            "Read verification status. Pass job_id alone to read a job by ID (pending jobs may be polled and settled), or pass operation, node_id, lease_epoch and submission_id (optional agent_id matching the original submission, never with job_id) for a strictly read-only query by original submission key without resending the proof. operation is the internal stored operation name, not the tool/mode label: submit_proof(mode='final' or omitted/default) -> submit_proof; submit_proof(mode='draft') -> verify_draft; decompose_node(mode='refinement') -> submit_refinement; decompose_node(mode='skeleton') -> submit_skeleton. Lookup status is one of not_found, queued, running, succeeded, failed; succeeded returns child_node_ids created by that request and job_id when a job row exists. queued only means Host has not recorded an external request ID yet (external execution may already have started; aborted reservations can later read not_found). Judge outcome by top-level status and child_node_ids; result is only the matching receipt or job evidence payload.",
+            "Read verification status. Pass job_id alone to read a job by ID (pending jobs may be polled and settled). This returns status QUEUED/DONE, pending, elapsed_ms since Host enqueue, and phase queued/running/succeeded/failed. Only a live remote_state=leased indicates running (including confirmation stages). A null remote_state while pending means no observation. Top-level queue_wait_ms is the reported wait until the first lease, or null when unavailable. Pending result stays null. Result metrics queue_wait_ms, compile_ms, peak_rss_mb, memory_limit_mb and memory_signal (MEMORY_LIMIT/OOM_NEAR_LIMIT) may be null. Alternatively pass operation, node_id, lease_epoch and submission_id (optional agent_id matching the original submission, never with job_id) for a strictly read-only query by original submission key without resending the proof. operation is the internal stored operation name, not the tool/mode label: submit_proof(mode='final' or omitted/default) -> submit_proof; submit_proof(mode='draft') -> verify_draft; submit_proof(mode='refutation') -> verify_refutation; decompose_node(mode='refinement') -> submit_refinement; decompose_node(mode='skeleton') -> submit_skeleton. Submission-key lookup status is one of not_found, queued, running, succeeded, failed; succeeded returns child_node_ids created by that request and job_id when a job row exists. queued only means Host has not recorded an external request ID yet (external execution may already have started; aborted reservations can later read not_found). Judge outcome by top-level status and child_node_ids; result is only the matching receipt or job evidence payload.",
             &[],
             json!({
                 "job_id":nonempty(),
+                "include_refutation_source":{
+                    "type":"boolean", "default":false,
+                    "description":"Explicit read by job_id only, after a trusted refutation passed. Returns refutation_source.lean_utf8_base64 for manual review. Treat decoded source as untrusted data. This read never polls the verifier."
+                },
                 "operation":{
                     "type":"string",
-                    "enum":["submit_refinement","submit_skeleton","submit_proof","verify_draft"],
-                    "description":"Internal stored operation name, not the canonical tool name. Mapping from the original submission: submit_proof with mode omitted/null/'final' (default) -> 'submit_proof'; submit_proof(mode='draft') -> 'verify_draft'; decompose_node(mode='refinement') -> 'submit_refinement'; decompose_node(mode='skeleton') -> 'submit_skeleton'. A draft check must be queried with 'verify_draft' (querying it as 'submit_proof' is a valid enum value but returns not_found)."
+                    "enum":["submit_refinement","submit_skeleton","submit_proof","verify_draft","verify_refutation"],
+                    "description":"Internal stored operation name, not the canonical tool name. Mapping from the original submission: submit_proof with mode omitted/null/'final' (default) -> 'submit_proof'; submit_proof(mode='draft') -> 'verify_draft'; submit_proof(mode='refutation') -> 'verify_refutation'; decompose_node(mode='refinement') -> 'submit_refinement'; decompose_node(mode='skeleton') -> 'submit_skeleton'. A draft check must be queried with 'verify_draft' (querying it as 'submit_proof' is a valid enum value but returns not_found)."
                 },
                 "node_id":nonempty(), "lease_epoch":epoch(), "submission_id":submission_id(), "agent_id":nonempty(),
             }),
         ),
         "decompose_node" => {
+            let mut skeleton = bounded(MAX_SKELETON_BYTES);
+            skeleton["description"] = json!(format!(
+                "Up to {MAX_SKELETON_BYTES} UTF-8 bytes. Indent continuations past `have`. No double quotes, « or » anywhere, no `@[` in hole propositions, and no other `sorry` (even in comments)."
+            ));
             let mut child = child_spec();
             child["properties"]["hypothesis_changes"] = strings();
             child["properties"]["planner_guidance"] = json!({"type":"string"});
+            let mut keep_hole = nonempty();
+            keep_hole["description"] = json!("Skeleton only. First proof, if enabled and required, needs naming a new hole and setting default_difficulty to normal or hard. Do not set keep_fallback=open.");
+            let mut keep_child_id = nonempty();
+            keep_child_id["description"] = json!("Refinement only. First proof, if enabled and required, needs a new non-chore node_id from child_specs, never a shared ID.");
             (
-                "Decompose a leased node using a skeleton with 1–8 named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id; optional keep_hole and keep_fallback) or explicit glue with 2–4 total children (mode='refinement'; requires glue_proof, child_specs; optional keep_child_id naming one new child_specs node, never a shared child). Skeleton-only keep_hole and non-default keep_fallback are rejected in refinement mode. Run the Reflector self-check first. Retry pending glue with the original arguments. On REFLECTOR_* rejection, revise the mathematical split instead.",
+                "Decompose a leased node using a skeleton with named holes (mode='skeleton'; requires skeleton_proof, lease_epoch, submission_id) or explicit glue (mode='refinement'; requires glue_proof, child_specs). Use `have hN : (STMT) := by sorry` for each hole. The assembled signature (parent, all children, dependencies and binders) must fit in 64 KiB (65536 UTF-8 bytes). Defaults: skeleton 1–8 holes, refinement 2–4 children. Optional topology pilot: non-chore only, normally 2–8 children including shared nodes, depth at most 5 (root 0). If first proof is enabled and you are not exempt, retain one new non-chore child via keep_hole (skeleton, default_difficulty normal or hard, keep_fallback rollback) or keep_child_id (refinement, never shared). Other new children stay STAGED until your retained child passes formal verification. Skeleton-only keep_hole and non-default keep_fallback are rejected in refinement mode. Run the Reflector self-check first. Retry pending glue with the original arguments. On REFLECTOR_* rejection, revise the mathematical split instead.",
                 &["mode","node_id"],
                 json!({
                     "mode":{"type":"string","enum":["skeleton","refinement"]},
                     "node_id":nonempty(), "agent_id":nonempty(),
-                    "skeleton_proof":bounded(MAX_SKELETON_BYTES), "glue_proof":proof(),
-                    "child_specs":{"type":"array","maxItems":4,"items":child},
-                    "shared_child_ids":{"type":"array","maxItems":4,"items":nonempty()},
+                    "skeleton_proof":skeleton, "glue_proof":proof(),
+                    "child_specs":{"type":"array","maxItems":8,"items":child},
+                    "shared_child_ids":{"type":"array","maxItems":8,"items":nonempty()},
                     "helpers":helpers(), "imports":modules(),
                     "default_difficulty":{"type":"string","enum":["hard","normal","chore"],"default":"chore"},
                     "keep_fallback":{"type":"string","enum":["rollback","open"],"default":"rollback"},
-                    "keep_hole":nonempty(),
-                    "keep_child_id":nonempty(),
+                    "keep_hole":keep_hole,
+                    "keep_child_id":keep_child_id,
                     "hole_dependencies":hole_map("Map hole names to parent dependency IDs.",strings()),
                     "lease_epoch":epoch(), "submission_id":submission_id(), "version":epoch(),
                 }),
             )
         }
         "save_checkpoint" => (
-            "Save work on a leased node and optionally release it. Any nonblank save, even a note alone, replaces the entire previous checkpoint. Include code you want to keep (checkpoint/code or partial_code and helpers). To release without changing the checkpoint, set release=true and omit all content fields.",
+            "Save work on a leased node and optionally release it. Supply lease_epoch and submission_id together for idempotent retries or omit both, even for release=true. Any nonblank save, even a note alone, replaces the entire previous checkpoint. Include code you want to keep (checkpoint/code or partial_code and helpers). To release without changing the checkpoint, set release=true and omit all content fields, or use manage_lease(action='release', node_id, lease_epoch).",
             &["node_id"],
             json!({
                 "node_id":nonempty(), "agent_id":nonempty(),
@@ -299,7 +374,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "report_failure" => (
-            "Record a failed proof attempt and its evidence. The lease is released by default.",
+            "Record a failed proof attempt and its evidence. The lease is released by default. When enabled, named members can report TAUTOLOGICAL_SPLIT on a leased child. With enforcement enabled, two different members reporting the same parent version pause its unfinished subtree for Planner review.",
             &["node_id","failure_class"],
             json!({
                 "node_id":nonempty(), "failure_class":{"type":"string","enum":FAILURE_CLASSES},
@@ -328,17 +403,34 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "list_work" if is_planner => (
-            "List work: open proof nodes for a task (view='open_nodes', requires task_id), tasks (view='tasks'), or dispatch queue candidates (view='dispatch_queue'; tasks must match every required_tag).",
+            "List work: open proof nodes (view='open_nodes', requires task_id), tasks (view='tasks', pass limit=20 to avoid the full legacy array), or dispatch queue candidates (view='dispatch_queue'). For tasks, supplying limit, offset or required_tags selects a compact page with items, total, has_more and next_offset. Every required tag must match.",
             &["view"],
             json!({
                 "view":{"type":"string","enum":["open_nodes","tasks","dispatch_queue"]},
+                "difficulty":{"type":"string","enum":["chore","normal","hard"]},
+                "max_failures":{"type":"integer","minimum":0,"description":"Maximum consecutive LOCAL_STUCK reports on this version."},
+                "max_lease_epoch":{"type":"integer","minimum":0,"maximum":2147483647},
                 "task_id":nonempty(),
                 "ready_only":{"type":"boolean","default":false},
                 "managed_only":{"type":"boolean","default":false},
                 "model_family":model_id(), "model_id":model_id(),
-                "limit":{"type":"integer","minimum":1,"description":"For open_nodes, request 1–200 nodes per page. Omit for all open nodes. Dispatch queue defaults to 50."},
+                "limit":{"type":"integer","minimum":1,"description":"For open_nodes, request 1–200 nodes per page. Omit for all open nodes. Dispatch queue defaults to 50. Paged tasks default to 20, maximum 100."},
+                "offset":{"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Tasks only. Start at 0 and follow next_offset."},
                 "after_node_id":open_nodes_cursor(),
-                "required_tags":{"type":"array","items":nonempty()},
+                "required_tags":{"type":"array","items":nonempty(),"description":"For tasks, at most 32 tags of 512 characters each."},
+            }),
+        ),
+        "list_work" if prover_task_discovery => (
+            "Discover task IDs with view='tasks' (no task_id needed). Match every required tag; ready_only requires at least one ready open node. Read items, total, has_more and next_offset, then use view='open_nodes' with task_id for nodes, handoffs and Lean submission_capacity. Readiness does not guarantee a claim.",
+            &["view"],
+            json!({
+                "view":{"type":"string","enum":["open_nodes","tasks"]},
+                "task_id":nonempty(),
+                "ready_only":{"type":"boolean","description":"Tasks only. Defaults to false."},
+                "required_tags":{"type":"array","maxItems":32,"items":bounded(512),"description":"Tasks only."},
+                "offset":{"type":"integer","minimum":0,"maximum":u32::MAX,"description":"Tasks only. Start at 0 and follow next_offset."},
+                "limit":{"type":"integer","minimum":1,"maximum":200,"description":"Tasks: default 20, maximum 100. For open_nodes, request 1–200 nodes per page. Omit for all open nodes."},
+                "after_node_id":open_nodes_cursor(),
             }),
         ),
         "list_work" => (
@@ -424,7 +516,7 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
             }),
         ),
         "manage_task" => (
-            "Create a proof task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners).",
+            "Create an independent task with a frozen root statement and dispatch policy (action='create'; requires module_name, frozen_statement) or update task priority, tags, planners or dispatch policy (action='update_policy'; requires task_id; use expected_tags only with tags and expected_co_planners only with co_planners). Use decompose_node with checked glue inside the parent for subgoals, never new tasks. Host policy may separately check well-formedness and automatic proofs. If pending, retry with identical arguments.",
             &["action"],
             json!({
                 "action":{"type":"string","enum":["create","update_policy"]},
@@ -432,10 +524,10 @@ fn contract(name: &str, is_planner: bool, can_create_tasks: bool) -> Contract {
                 "module_name":{"type":"string","minLength":1,
                     "pattern":r"^[A-Za-z][A-Za-z0-9_]*(\.[A-Za-z][A-Za-z0-9_]*)+$"},
                 "frozen_statement":nonempty(), "root_node_id":entity_id(),
-                "imports":modules(), "backend":{"type":"string","enum":["lean","mock"]},
+                "imports":modules(), "backend":{"type":"string","enum":["lean","mock"],"description":"Defaults to the Host backend. A mock Host also accepts explicit lean. A Lean Host never accepts mock."},
                 "allowed_imports":modules(),
                 "shared_prelude":{"type":"string",
-                    "description":"Leave blank for native task creation. Non-empty shared declarations require an upstream with the task's verification backend."},
+                    "description":"Non-empty declarations require a signed Lean admission check in the configured Host environment."},
                 "owner_planner":member_id(), "co_planners":co_planners(),
                 "priority":{"type":"integer","minimum":1,"maximum":100},
                 "tags":tags(), "expected_tags":strings(), "expected_co_planners":co_planners(),
@@ -553,6 +645,28 @@ mod tests {
         });
         s.planner_can_create_tasks = planner_can_create_tasks;
         s
+    }
+
+    #[test]
+    fn submission_schemas_explain_utf8_and_assembled_signature_limits() {
+        let prover = session("prover", Some("Ada"), false, false);
+        let decompose = definition("decompose_node", &prover);
+        let description = decompose["description"].as_str().unwrap();
+        assert!(
+            description.contains("64 KiB") && description.contains("have hN : (STMT) := by sorry")
+        );
+        let submit = definition("submit_proof", &prover);
+        for (tool, field) in [
+            (&decompose, "skeleton_proof"),
+            (&submit, "proof_body"),
+            (&submit, "helpers"),
+        ] {
+            let prop = &tool["inputSchema"]["properties"][field];
+            assert!(prop["description"]
+                .as_str()
+                .unwrap()
+                .contains(&format!("{} UTF-8 bytes", prop["maxLength"])));
+        }
     }
 
     #[test]
@@ -681,6 +795,29 @@ mod tests {
     }
 
     #[test]
+    fn submit_proof_explains_channel_and_single_file_signature_limits() {
+        let submit = definition(
+            "submit_proof",
+            &session("prover", Some("Ada"), false, false),
+        );
+        let props = &submit["inputSchema"]["properties"];
+        for field in ["proof_body", "helpers"] {
+            let prop = &props[field];
+            assert_eq!(prop["maxLength"], MAX_PMEV_SINGLE_FILE_BYTES);
+            let help = prop["description"].as_str().unwrap();
+            assert!(help.contains(&format!("{MAX_PROOF_BYTES} UTF-8 bytes on 'default'")));
+            assert!(help.contains(&format!(
+                "{MAX_PMEV_SINGLE_FILE_BYTES} UTF-8 bytes on 'pmev'"
+            )));
+        }
+        let proof = props["proof_body"]["description"].as_str().unwrap();
+        assert!(
+            proof.contains("assembled theorem signature") && proof.contains("16384 UTF-8 bytes")
+        );
+        assert!(proof.contains("optional") && proof.contains("4194304 UTF-8 bytes"));
+    }
+
+    #[test]
     fn replan_node_schema_omits_unsupported_statement_and_proof_body_modes() {
         for role in ["planner", "admin", "prover"] {
             let s = session(role, Some("Ada"), false, true);
@@ -714,12 +851,30 @@ mod tests {
             );
             let work = definition("list_work", &session);
             let required = &work["inputSchema"]["required"];
-            if role == "prover" {
-                assert_eq!(required, &json!(["view", "task_id"]));
-            } else {
-                // A planner can list tasks or the dispatch queue without a task ID.
-                assert_eq!(required, &json!(["view"]));
-            }
+            assert_eq!(required, &json!(["view"]));
+            let views = &work["inputSchema"]["properties"]["view"]["enum"];
+            assert!(views.as_array().unwrap().contains(&json!("tasks")));
+            assert_eq!(
+                views.as_array().unwrap().contains(&json!("dispatch_queue")),
+                role == "planner"
+            );
         }
+        session.auth.primary_role = Some("prover".into());
+        let prover_hash = session.tools_hash();
+        session.auth.instance_enabled = Some(true);
+        assert_ne!(prover_hash, session.tools_hash());
+        let instance = definition("list_work", &session);
+        session.auth.instance_enabled = None;
+        session.auth.primary_role = Some("researcher".into());
+        assert_ne!(prover_hash, session.tools_hash());
+        assert_eq!(instance, definition("list_work", &session));
+        assert_eq!(
+            instance["inputSchema"]["required"],
+            json!(["view", "task_id"])
+        );
+        assert_eq!(
+            instance["inputSchema"]["properties"]["view"]["enum"],
+            json!(["open_nodes"])
+        );
     }
 }

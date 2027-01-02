@@ -9,11 +9,13 @@ mod dispatch;
 mod helpers;
 mod node_settings;
 mod proposal_review;
+mod quota;
 pub(crate) mod replanning;
 mod runtime_settings;
 mod task_policy;
 
 use helpers::{authorize_locked_targets, decode_str_list, map_sqlx};
+pub use quota::planner_quota;
 pub use runtime_settings::RuntimeSettingsRepository;
 
 use super::PgRepositories;
@@ -29,6 +31,12 @@ use sqlx::Row;
 /// directly so 403/400/404/409/503 semantics are preserved without cross-transaction TOCTOU.
 #[async_trait]
 pub trait PlannerWriteRepository: Send + Sync {
+    async fn planner_task_quota(&self, _member_id: &str) -> Result<PlannerQuota, DomainError> {
+        Err(DomainError::ServiceUnavailable(
+            "planner quota unavailable".into(),
+        ))
+    }
+
     /// Apply the planner-owned, version-fenced node replan transaction (`C-064`).
     async fn replan_node(
         &self,
@@ -65,6 +73,19 @@ pub trait PlannerWriteRepository: Send + Sync {
         &self,
         params: &CreateTaskDbParams,
     ) -> Result<TaskPolicyMetadata, DomainError>;
+
+    async fn create_root_task_authorized(
+        &self,
+        params: &CreateTaskDbParams,
+        authority: TaskCreateAuthority<'_>,
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        if authority.credential.is_some() {
+            return Err(DomainError::Forbidden(
+                "task credential recheck unavailable".into(),
+            ));
+        }
+        self.create_root_task(params).await
+    }
 
     async fn update_task_policy(
         &self,
@@ -184,6 +205,17 @@ pub trait PlannerWriteRepository: Send + Sync {
 
 #[async_trait]
 impl PlannerWriteRepository for PgRepositories {
+    async fn planner_task_quota(&self, member_id: &str) -> Result<PlannerQuota, DomainError> {
+        let mut tx = self
+            .pool
+            .begin_read_only()
+            .await
+            .map_err(DataError::into_domain)?;
+        let quota = planner_quota(&mut tx, member_id).await?;
+        tx.commit().await.map_err(map_sqlx)?;
+        Ok(quota)
+    }
+
     async fn replan_node(
         &self,
         actor: &PlannerActor,
@@ -214,7 +246,15 @@ impl PlannerWriteRepository for PgRepositories {
         &self,
         params: &CreateTaskDbParams,
     ) -> Result<TaskPolicyMetadata, DomainError> {
-        task_policy::create_root_task(self, params).await
+        task_policy::create_root_task(self, params, None).await
+    }
+
+    async fn create_root_task_authorized(
+        &self,
+        params: &CreateTaskDbParams,
+        authority: TaskCreateAuthority<'_>,
+    ) -> Result<TaskPolicyMetadata, DomainError> {
+        task_policy::create_root_task(self, params, Some(authority)).await
     }
 
     async fn update_task_policy(

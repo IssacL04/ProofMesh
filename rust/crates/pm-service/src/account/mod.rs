@@ -328,7 +328,21 @@ impl<R: AccountAdminRepository> ProverInstanceService<R> {
                 .saturating_add(points.lease_bonus(member_id).await),
             None => self.lease_limit,
         };
+        let work = activity.then(|| {
+            let alias = |id: &str| sha256_hex(&format!("{member_id}\0{id}"))[..10].to_owned();
+            raw.work
+                .into_iter()
+                .map(|mut item| {
+                    item.task_ref = alias(&item.task_ref);
+                    item.node_ref = alias(&item.node_ref);
+                    item.agent_ref = item.agent_ref.as_deref().map(alias);
+                    item
+                })
+                .collect()
+        });
         Ok(ProverInstancesSnapshot {
+            pat_pings: BTreeMap::new(),
+            work,
             desired_count,
             max_instances: PROVER_MAX_INSTANCES,
             lease_limit,
@@ -814,6 +828,15 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
     }
 
     pub async fn manage_github(&self, body: Value, now: f64) -> Result<Value, DomainError> {
+        self.manage_github_as("host", body, now).await
+    }
+
+    pub async fn manage_github_as(
+        &self,
+        actor: &str,
+        body: Value,
+        now: f64,
+    ) -> Result<Value, DomainError> {
         let data = body
             .as_object()
             .ok_or_else(|| DomainError::BadRequest("expected JSON object".into()))?;
@@ -891,7 +914,7 @@ impl<R: AccountAdminRepository> GitHubAccountService<R> {
             }
         };
         self.repo
-            .manage_github(action, now)
+            .manage_github_as(actor, action, now)
             .await
             .map_err(DataError::into_domain)
     }

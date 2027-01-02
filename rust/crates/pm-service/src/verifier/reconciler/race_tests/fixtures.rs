@@ -1,6 +1,6 @@
-struct FailingApi {
-    enqueue_err: DomainError,
-    poll_res: Result<TrustedJobStatus, DomainError>,
+pub(super) struct FailingApi {
+    pub(super) enqueue_err: DomainError,
+    pub(super) poll_res: Result<TrustedJobStatus, DomainError>,
 }
 
 #[async_trait]
@@ -56,6 +56,8 @@ fn proof_input(sub: &str) -> McpProofDispatchInput {
         proof_body: "by decide".into(),
         helpers: String::new(),
         imports: Some(vec!["Mathlib".into()]),
+        verifier_channel: pm_domain::VerifierChannel::Default,
+        modules: None,
         agent_id: "Ada:1".into(),
         member_id: "Ada".into(),
         authenticated_member: Some("Ada".into()),
@@ -80,6 +82,8 @@ fn decomp_input(sub: &str) -> McpDecompositionDispatchInput {
             parent_node_id: "n-1".into(),
             agent_id: "Ada:1".into(),
             member_key: "Ada".into(),
+            authenticated_member: Some("Ada".into()),
+            authenticated_admin: false,
             lease_epoch: Some(2),
             expected_version: None,
             glue_proof:

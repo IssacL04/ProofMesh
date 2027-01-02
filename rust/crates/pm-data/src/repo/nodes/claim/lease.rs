@@ -19,9 +19,13 @@ use std::time::Instant;
 pub(crate) async fn renew_lease(
     repo: &PgRepositories,
     req: &RenewLeaseRequest,
+    scope: Option<&PlannerLeaseScope>,
 ) -> Result<LeaseStatusRecord, DataError> {
     let started = Instant::now();
     let mut tx = repo.pool.begin_read_write().await?;
+    if let Some(scope) = scope {
+        super::scope::lock_direct_planner(&mut tx, scope).await?;
+    }
     // Renew has no member parameter. Discover the exact key without locking
     // the node. Recheck the key and epoch in the CAS even if the caller omits the epoch.
     let (member_key, epoch): (Option<String>, i32) =
@@ -37,7 +41,7 @@ pub(crate) async fn renew_lease(
     let member = member_key
         .as_deref()
         .unwrap_or_else(|| req.agent_id.split(':').next().unwrap_or_default().trim());
-    lock_claim_gates(&mut tx, member, &req.agent_id, true).await?;
+    let instance = lock_claim_gates(&mut tx, member, &req.agent_id, true).await?;
 
     let existing = sqlx::query(
         "SELECT task_id, lease_expires_at, initial_activity_deadline_at, session_deadline_at
@@ -53,17 +57,22 @@ pub(crate) async fn renew_lease(
     let old_expiry: Option<f64> = existing.try_get("lease_expires_at")?;
     let initial_deadline: Option<f64> = existing.try_get("initial_activity_deadline_at")?;
     let session_deadline: Option<f64> = existing.try_get("session_deadline_at")?;
+    let fallback = super::scope::fallback_ttl(&mut tx, &task_id, scope).await?;
+    if scope.is_some() && req.planner_override && fallback.is_none() {
+        super::scope::require_direct_agent(instance)?;
+    }
+    let ttl = fallback.unwrap_or(req.lease_ttl_seconds);
     let (requested_at, checked_at) = super::extension_times(&mut tx, req.now, started).await?;
     let policy = current_schedule_policy(&mut tx, checked_at).await?;
-    let requested_expiry = requested_at + req.lease_ttl_seconds;
+    let requested_expiry = requested_at + ttl;
     let proposed = old_expiry.map_or(requested_expiry, |old| old.max(requested_expiry));
     let capped = capped_expiry(&policy, &task_id, proposed);
     let next_expiry = compute_renew_expiry(
         requested_at,
-        req.lease_ttl_seconds,
+        ttl,
         old_expiry,
         initial_deadline,
-        req.planner_override,
+        req.planner_override && fallback.is_none(),
         capped,
         session_deadline,
     );
@@ -145,7 +154,8 @@ pub(crate) async fn get_lease_status(
     let mut tx = repo.pool.begin_read_only().await?;
     let row = sqlx::query(
         "SELECT task_id, status, version, lease_epoch, claimed_by,
-                lease_expires_at, initial_activity_deadline_at
+                lease_expires_at, initial_activity_deadline_at,
+                EXISTS (SELECT 1 FROM first_proof_batches WHERE kept_node_id=$1) AS retained
          FROM nodes WHERE node_id = $1",
     )
     .bind(node_id)
@@ -184,8 +194,12 @@ pub(crate) async fn get_lease_status(
     Ok(Some(LeaseStatusRecord {
         node_id: node_id.to_string(),
         task_id: row.try_get("task_id")?,
-        status: if status == "LEASED" && !effective_leased {
-            "OPEN".into()
+        status: if !effective_leased && matches!(status.as_str(), "OPEN" | "LEASED") {
+            if row.try_get::<bool, _>("retained")? {
+                "STAGED".into()
+            } else {
+                "OPEN".into()
+            }
         } else {
             status
         },
@@ -237,7 +251,7 @@ pub(crate) async fn list_open_nodes(
                 min_tier: r.try_get("min_tier")?,
                 preferred_tier: r.try_get("preferred_tier")?,
                 depends_on: decode_json_vec(&deps_raw)?,
-                planner_guidance: r.try_get("planner_guidance")?,
+                planner_guidance: pm_domain::visible_guidance(r.try_get("planner_guidance")?),
             })
         })
         .collect()

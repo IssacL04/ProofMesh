@@ -1,6 +1,83 @@
 use super::super::*;
 
+#[cfg(test)]
+#[test]
+fn pure_release_is_discoverable_and_separate_from_checkpoint_replay_and_final_jobs() {
+    let session = McpSession::from_auth(AuthContext::default());
+    let lease = tool_schema::definition("manage_lease", &session);
+    let actions = &lease["inputSchema"]["properties"]["action"]["enum"];
+    for (action, target) in [
+        ("release", "release_lease"),
+        ("release_after_submit", "release_after_submit"),
+    ] {
+        assert!(actions.as_array().unwrap().contains(&json!(action)));
+        let args = json!({"action":action, "node_id":"n"});
+        let route = orthogonal::resolve("manage_lease", &args).unwrap();
+        assert_eq!(route.target, target);
+        assert_eq!(*route.args, json!({"node_id":"n"}));
+        assert!(is_prover_tool(target));
+        assert!(!is_known_tool(target));
+    }
+    let save = tool_schema::definition("save_checkpoint", &session);
+    assert!(save["description"]
+        .as_str()
+        .unwrap()
+        .contains("lease_epoch and submission_id together"));
+}
+
 impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
+    pub(super) async fn handle_release_lease(
+        &self,
+        session: &McpSession,
+        args: &Value,
+        clock: DispatchClock,
+    ) -> Result<Value, NativeToolError> {
+        let node_id = required_str(args, "node_id")?;
+        let agent_id = resolve_agent_id(session, args)?;
+        if args.as_object().is_some_and(|fields| {
+            fields.keys().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    "node_id" | "agent_id" | "lease_epoch" | "version"
+                )
+            })
+        }) {
+            return Err(DomainError::BadRequest(
+                "release only accepts node_id, agent_id, lease_epoch and version. Use save_checkpoint to save work or release_after_submit for an accepted final proof.".into(),
+            )
+            .into());
+        }
+        let guard = |key| match optional_i32(args, key)? {
+            Some(n) if n > 0 => Ok(Some(n)),
+            None if args.get(key).is_none() => Ok(None),
+            _ => Err(DomainError::BadRequest(format!(
+                "{key} must be a positive integer"
+            ))),
+        };
+        let member_key = session
+            .auth
+            .member_id
+            .clone()
+            .unwrap_or_else(|| canonical_member_from_agent(&agent_id));
+        // Reuse the locked LEASED -> OPEN transition. An empty payload preserves
+        // the stored draft, records no new work and never claims a replay receipt.
+        let outcome = self
+            .repo
+            .save_checkpoint(&SaveCheckpointRequest {
+                node_id: node_id.to_string(),
+                agent_id,
+                member_key,
+                lease_epoch: guard("lease_epoch")?,
+                expected_version: guard("version")?,
+                release: true,
+                now: clock.now(),
+                ..Default::default()
+            })
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(json!(outcome))
+    }
+
     pub(super) async fn handle_save_checkpoint(
         &self,
         session: &McpSession,
@@ -36,22 +113,25 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         };
         let outcome = self
             .repo
-            .save_checkpoint(&SaveCheckpointRequest {
-                node_id: node_id.to_string(),
-                agent_id,
-                member_key,
-                lease_epoch,
-                expected_version,
-                checkpoint_code: parsed.checkpoint_code,
-                release,
-                input_tokens,
-                output_tokens,
-                total_tokens,
-                lease_ttl_seconds: Some(lease_ttl_seconds),
-                submission_id,
-                request_digest,
-                now: clock.now(),
-            })
+            .save_checkpoint_scoped(
+                &SaveCheckpointRequest {
+                    node_id: node_id.to_string(),
+                    agent_id,
+                    member_key,
+                    lease_epoch,
+                    expected_version,
+                    checkpoint_code: parsed.checkpoint_code,
+                    release,
+                    input_tokens,
+                    output_tokens,
+                    total_tokens,
+                    lease_ttl_seconds: Some(lease_ttl_seconds),
+                    submission_id,
+                    request_digest,
+                    now: clock.now(),
+                },
+                self.config.planner_lease_scope(session).as_ref(),
+            )
             .await
             .map_err(DataError::into_domain)?;
         let mut reply = json!(outcome);
@@ -83,6 +163,16 @@ impl<R: NodeWriteRepository + McpProverRepository> McpService<R> {
         let failure_class = required_str(args, "failure_class")?;
         if !FAILURE_CLASSES.contains(&failure_class) {
             return Err(DomainError::BadRequest("invalid failure_class".into()).into());
+        }
+        // A caller-supplied agent prefix must never create a community vote.
+        if failure_class == "TAUTOLOGICAL_SPLIT"
+            && session
+                .auth
+                .member_id
+                .as_deref()
+                .is_none_or(|m| m.trim().is_empty())
+        {
+            return Err(DomainError::Forbidden("named_member_required".into()).into());
         }
         let lease_epoch = optional_i32(args, "lease_epoch")?;
         let expected_version = optional_i32(args, "version")?;

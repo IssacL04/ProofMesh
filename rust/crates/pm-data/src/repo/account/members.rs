@@ -7,6 +7,29 @@ pub(super) async fn create_member_token(
     max_active: i64,
 ) -> Result<MemberPatRecord, DataError> {
     let mut tx = repo.pool.begin_read_write().await?;
+    // A planner may have lost the role between request authentication and PAT
+    // issuance. Serialize with the audit transaction before taking pm_member_pat,
+    // as already done for device grants. Static identities have no GitHub row.
+    if params
+        .roles
+        .iter()
+        .any(|r| normalize_role_token(r) == "planner")
+    {
+        let raw: Option<String> = sqlx::query_scalar(
+            "SELECT roles FROM github_members WHERE lower(member_id) = lower($1) FOR SHARE",
+        )
+        .bind(&params.member_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(raw) = raw {
+            let grants = normalize_role_set(&decode_roles_json(&raw)?);
+            if !member_allows_role(&grants, "planner") {
+                return Err(DataError::Forbidden(
+                    "planner role no longer granted".into(),
+                ));
+            }
+        }
+    }
     let record = insert_pat(&mut tx, params, max_active).await?;
     tx.commit().await?;
     Ok(record)
@@ -287,6 +310,17 @@ pub(super) async fn demote_tokens_for_quarantined_worker(
     for member_lower in &affected_lower {
         lock_member_pat(&mut tx, member_lower).await?;
     }
+
+    // A draft-only PAT has no trust bit to demote. Fence all its outstanding
+    // permits and prevent reissuance, including with a new PAT, under the same
+    // locks as the existing quarantine path.
+    sqlx::query(
+        "UPDATE github_members SET formal_quarantined = TRUE
+         WHERE LOWER(member_id) = ANY($1) AND NOT formal_quarantined",
+    )
+    .bind(&affected_vec)
+    .execute(&mut *tx)
+    .await?;
 
     // Phase 3: lock ALL `member_tokens` rows of affected members in `token_id ASC`
     // order and demote EVERY active `trusted_verifier` PAT to `draft_verifier`.

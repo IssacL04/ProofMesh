@@ -1,6 +1,91 @@
 use super::*;
 
 #[tokio::test]
+async fn reflector_exact_signed_codes_replay_but_compiler_diagnostics_are_not_codes() {
+    for detail in [
+        "REFLECTOR_EQUIVALENT_TO_PARENT",
+        "REFLECTOR_DUPLICATE_CHILD",
+        "REFLECTOR_TRIVIAL_CHILD",
+        "REFLECTOR_UNUSED_CHILD",
+        "REFLECTOR_PROBE_INCONCLUSIVE",
+        "Target.lean:5:2: error: REFLECTOR_UNUSED_CHILD",
+        "REFLECTOR_UNUSED_CHILD\n",
+        "REFLECTOR_UNKNOWN",
+    ] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let api = FakeApi::new(
+            true,
+            Ok(TrustedJobStatus::Completed {
+                outcome: "failed".into(),
+                trusted: true,
+                verified: false,
+                failure_class: Some("proof_rejected".into()),
+                receipt_json: json!({
+                    "outcome":"failed", "trusted":true, "failure_class":"proof_rejected",
+                    "capability":"lean4:l1", "detail":detail
+                }),
+            }),
+        );
+        let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+            .with_glue_inline_wait(Duration::ZERO);
+        let input = sample_decomp_input("submit_refinement", Some("probe"), &"c".repeat(64));
+        let expected = match detail {
+            "REFLECTOR_EQUIVALENT_TO_PARENT"
+            | "REFLECTOR_DUPLICATE_CHILD"
+            | "REFLECTOR_TRIVIAL_CHILD"
+            | "REFLECTOR_UNUSED_CHILD" => detail,
+            _ => "COMPILE_ERROR",
+        };
+        for _ in 0..2 {
+            let outcome = bridge
+                .dispatch_mcp_decomposition(input.clone())
+                .await
+                .unwrap();
+            let McpDecompositionOutcome::Rejected(result) = outcome else {
+                panic!("unexpected outcome {outcome:?}");
+            };
+            assert_eq!(result["error_code"], expected);
+        }
+        assert_eq!(api.trusted_enqueues.lock().unwrap().len(), 1);
+        assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn reflector_inconclusive_is_an_infrastructure_fault_not_a_split_rejection() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = FakeApi::new(
+        true,
+        Ok(TrustedJobStatus::Completed {
+            outcome: "infra_fault".into(),
+            trusted: true,
+            verified: false,
+            failure_class: Some("environment".into()),
+            receipt_json: json!({
+                "outcome":"infra_fault","trusted":true,"failure_class":"environment",
+                "capability":"lean4:l1","detail":"REFLECTOR_PROBE_INCONCLUSIVE"
+            }),
+        }),
+    );
+    let bridge =
+        ExternalVerifierBridge::new(repo.clone(), api).with_glue_inline_wait(Duration::ZERO);
+    let input = sample_decomp_input("submit_skeleton", Some("probe-budget"), &"f".repeat(64));
+    assert!(matches!(
+        bridge.dispatch_mcp_decomposition(input).await,
+        Err(DomainError::ServiceUnavailable(_))
+    ));
+    let state = repo.0.lock().unwrap();
+    assert!(state.committed_decomps.is_empty());
+    let stored = state.jobs.values().next().unwrap();
+    let result: Value = serde_json::from_str(stored.result_json.as_deref().unwrap()).unwrap();
+    assert_eq!(result["execution_class"], "ENV_FAULT");
+    assert_eq!(result["retryable"], true);
+    assert!(result.get("error_code").is_none());
+}
+
+#[tokio::test]
 async fn decomposition_commits_on_trusted_pass_and_replays_after_decomposed() {
     let repo = MemRepo::default();
     repo.0.lock().unwrap().leaf = Some(sample_leaf());
@@ -77,7 +162,7 @@ async fn decomposition_rejects_broken_glue_with_diagnostics_without_committing()
             receipt_json: json!({
                 "outcome": "failed",
                 "trusted": true,
-                "detail": "Target.lean:5:2: error: type mismatch"
+                "detail": "Target.lean:1:0: warning: unused\nTarget.lean:5:2: error: type mismatch"
             }),
         }),
     );
@@ -95,7 +180,11 @@ async fn decomposition_rejects_broken_glue_with_diagnostics_without_committing()
         .as_str()
         .unwrap()
         .contains("type mismatch"));
-    assert_eq!(payload["errors"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        payload["errors"],
+        json!(["Target.lean:5:2: error: type mismatch"])
+    );
+    assert_eq!(payload["warning_count"], 1);
     // Node must remain LEASED and uncommitted.
     assert!(repo.0.lock().unwrap().committed_decomps.is_empty());
     assert_eq!(
@@ -336,6 +425,8 @@ fn commit_decomposition_request_deserializes_with_defaulted_optional_fields() {
     let parsed: CommitDecompositionRequest = serde_json::from_str(&minimal_legacy_json).unwrap();
     assert_eq!(parsed.operation, "submit_skeleton");
     assert_eq!(parsed.parent_node_id, "n-1");
+    assert!(parsed.authenticated_member.is_none());
+    assert!(!parsed.authenticated_admin);
     assert!(parsed.lease_epoch.is_none());
     assert!(parsed.expected_version.is_none());
     assert!(parsed.glue_helpers.is_empty());
@@ -355,4 +446,133 @@ fn commit_decomposition_request_deserializes_with_defaulted_optional_fields() {
     // Truly corrupt / missing required identity fields still fail deserialization.
     assert!(serde_json::from_str::<CommitDecompositionRequest>("{}").is_err());
     assert!(serde_json::from_str::<CommitDecompositionRequest>("{broken").is_err());
+}
+
+#[tokio::test]
+async fn decomposition_checks_assembled_utf8_bytes_before_reserving_or_probing() {
+    // The small hole would be eligible for a draft probe on its own.
+    let skeleton = |padding| {
+        let proof = format!(
+            "by\n  have h1 : (4 = 2 + 2) := by sorry\n  have h2 : (∀ α{} : Nat, 1 = 1) := by sorry\n  exact h1.symm",
+            "x".repeat(padding)
+        );
+        let expanded =
+            crate::mcp::skeleton::expand_skeleton(&proof, "normal", &[], "micro_0123456789abcdef")
+                .unwrap();
+        let mut input = sample_decomp_input("submit_skeleton", Some("size"), &"a".repeat(64));
+        input.commit_req.children = expanded.children;
+        input.commit_req.glue_proof = expanded.glue;
+        input
+    };
+    let req = skeleton(0).commit_req;
+    let base = crate::verifier::assembly::assemble_glue_obligation(
+        &DecompositionVerificationContext {
+            leaf: sample_leaf(),
+            shared_children: vec![],
+        },
+        &req.children,
+        &req.glue_proof,
+        "",
+        None,
+    )
+    .unwrap()
+    .signature
+    .len();
+
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let mut api = FakeApi::new(true, Ok(formal_result(true)));
+    Arc::get_mut(&mut api).unwrap().draft = Some(TrustedJobStatus::Exhausted);
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone())
+        .with_glue_inline_wait(Duration::ZERO);
+    let oversized = skeleton(65537 - base);
+    let err = bridge
+        .dispatch_mcp_decomposition(oversized)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, DomainError::BadRequest(ref msg)
+        if msg.contains("SIGNATURE_TOO_LARGE") && msg.contains("signature_bytes=65537")
+        && msg.contains("limit_bytes=65536")),
+        "{err:?}"
+    );
+    assert!(repo.0.lock().unwrap().jobs.is_empty());
+    assert!(api.trusted_enqueues.lock().unwrap().is_empty());
+
+    let result = bridge
+        .dispatch_mcp_decomposition(skeleton(65536 - base))
+        .await
+        .unwrap();
+    assert!(matches!(result, McpDecompositionOutcome::Committed(_)));
+    let sent = api.enqueued_payloads.lock().unwrap();
+    assert_eq!(sent.len(), 2); // Only the small hole fits the draft lane.
+    assert_eq!(sent[0].request.capability, "lean4:l1-draft");
+    assert_eq!(sent[1].request.capability, "lean4:l1");
+    assert_eq!(sent[1].signatures[0].len(), 65536);
+}
+
+#[tokio::test]
+async fn decomposition_rejects_oversized_encoded_body_before_reservation() {
+    let repo = MemRepo::default();
+    repo.0.lock().unwrap().leaf = Some(sample_leaf());
+    let api = FakeApi::new(true, Ok(formal_result(true)));
+    let bridge = ExternalVerifierBridge::new(repo.clone(), api.clone());
+    let mut input = sample_decomp_input("submit_refinement", Some("size"), &"a".repeat(64));
+    input.commit_req.glue_proof = format!("by\n  -- {}\n  trivial", "\\".repeat(1_320_000));
+    let err = bridge.dispatch_mcp_decomposition(input).await.unwrap_err();
+    assert!(matches!(err, DomainError::BadRequest(msg) if msg.contains("2621440")));
+    assert!(repo.0.lock().unwrap().jobs.is_empty());
+    assert!(api.trusted_enqueues.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn confirmed_unsent_decomposition_releases_reservation_but_a_404_does_not() {
+    let unsent = DomainError::ServiceUnavailable(crate::verifier::client::UNSENT_UPSTREAM.into());
+    let timeout = DomainError::ServiceUnavailable("timeout".into());
+    let missing = DomainError::NotFound("still writing".into());
+    for (send, probe) in [
+        (unsent.clone(), missing.clone()),
+        (timeout.clone(), unsent.clone()),
+        (timeout.clone(), missing),
+    ] {
+        let repo = MemRepo::default();
+        repo.0.lock().unwrap().leaf = Some(sample_leaf());
+        let retained = matches!(probe, DomainError::NotFound(_)) && send == timeout;
+        let bridge = ExternalVerifierBridge::new(
+            repo.clone(),
+            Arc::new(race_tests::FailingApi {
+                enqueue_err: send,
+                poll_res: Err(probe),
+            }),
+        )
+        .with_glue_inline_wait(Duration::ZERO);
+        let input = sample_decomp_input("submit_refinement", Some("not-sent"), &"a".repeat(64));
+        assert!(matches!(
+            bridge.dispatch_mcp_decomposition(input).await,
+            Err(DomainError::ServiceUnavailable(_))
+        ));
+        if retained {
+            let id = repo.0.lock().unwrap().jobs.keys().next().unwrap().clone();
+            assert!(
+                bridge
+                    .poll_mcp_job(&id, 150.)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .pending
+            );
+            let restarted = ExternalVerifierBridge::new(
+                repo.clone(),
+                Arc::new(race_tests::FailingApi {
+                    enqueue_err: timeout.clone(),
+                    poll_res: Err(unsent.clone()),
+                }),
+            );
+            assert_eq!(restarted.reconcile_pending_mcp_jobs(151.).await, 1);
+        }
+        let state = repo.0.lock().unwrap();
+        assert_eq!(state.aborted_jobs.len() + state.jobs.len(), 1);
+        assert!(state.jobs.values().all(|j| j.is_retryable_failure()));
+        assert!(state.committed_decomps.is_empty());
+    }
 }

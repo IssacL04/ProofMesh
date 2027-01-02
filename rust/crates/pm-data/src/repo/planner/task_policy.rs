@@ -3,15 +3,21 @@ use crate::{DataError, PgRepositories};
 use pm_domain::*;
 use std::collections::BTreeSet;
 
+mod authority;
+
 pub(super) async fn create_root_task(
     repo: &PgRepositories,
     params: &CreateTaskDbParams,
+    authority: Option<TaskCreateAuthority<'_>>,
 ) -> Result<TaskPolicyMetadata, DomainError> {
     let mut tx = repo
         .pool
-        .begin_read_write()
+        .begin_read_committed()
         .await
         .map_err(DataError::into_domain)?;
+    if let Some(member) = params.planner_charged_to.as_deref() {
+        super::quota::admit_task(&mut tx, member).await?;
+    }
     let imports_json = serde_json::to_string(&params.imports)
         .map_err(|e| DomainError::Internal(format!("serialize imports: {e}")))?;
     let allowed_json = serde_json::to_string(&params.allowed_imports)
@@ -26,11 +32,17 @@ pub(super) async fn create_root_task(
         0_i32
     };
 
+    // This must follow any quota waits and immediately precede the writes.
+    if let Some(authority) = authority {
+        authority::check(&mut tx, authority).await?;
+    }
     let row = sqlx::query(
         "INSERT INTO tasks \
          (task_id, module_name, frozen_statement, imports, backend, status, \
-          allowed_imports, shared_prelude, owner_planner, co_planners, priority, tags, dispatch_enabled) \
-         VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7, $8, $9, $10, $11, $12) \
+          allowed_imports, shared_prelude, owner_planner, co_planners, priority, tags, dispatch_enabled, \
+          planner_charged_to, created_at) \
+         VALUES ($1, $2, $3, $4, $5, 'ACTIVE', $6, $7, $8, $9, $10, $11, $12, \
+                 lower($13), extract(epoch from clock_timestamp())::float8) \
          RETURNING task_id, module_name, status, backend, owner_planner, \
                    co_planners, priority, tags, dispatch_enabled, pause_reason",
     )
@@ -46,6 +58,7 @@ pub(super) async fn create_root_task(
     .bind(params.priority)
     .bind(&tags_json)
     .bind(dispatch_flag)
+    .bind(params.planner_charged_to.as_deref())
     .fetch_one(&mut *tx)
     .await
     .map_err(map_sqlx)?;

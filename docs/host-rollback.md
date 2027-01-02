@@ -4,6 +4,8 @@
 
 涉及 [0025 身份](../proofmesh/schema/sql/migrations/0025-simplify-identity-tables.sql)、[0026 验证器](../proofmesh/schema/sql/migrations/0026-drop-verifier-tables.sql) 或 [0027 巡检](../proofmesh/schema/sql/migrations/0027-drop-patrol-tables.sql) 时，必须在停写窗口执行。升级会删除旧身份表和列、验证队列与证书表、巡检候选表。旧程序可能仍依赖这些对象，单独回切二进制会留下不兼容的数据库。后续迁移 [0028 外部验证派发](../proofmesh/schema/sql/migrations/0028-external-verifier-dispatches.sql)、[0030 拆解操作](../proofmesh/schema/sql/migrations/0030-external-verifier-decomposition-ops.sql)、[0031 项目派发守卫](../proofmesh/schema/sql/migrations/0031-project-dispatch-guards.sql) 与 [0032 节点归属审计](../proofmesh/schema/sql/migrations/0032-node-contributor-changes.sql) 均为新增表、扩展约束或守卫触发器；跨过 `0025`–`0027` 破坏性迁移窗口后，仍不可在不恢复数据库的情况下直接回切至 `v3.0.0` 二进制。后续黑板迁移须按届时实际发布清单重新演练。
 
+**积分队列迁移 26123079 也需要停写和迁移前快照。** 即使子树策略始终关闭且没有待发事件，六列唯一约束仍与旧 Host 的五列写入冲突。旧版裸启动的 `/api/health` 可能返回 200。必须先用目标旧版执行 `pm-host --check-migrations`，非零立即停止切换。恢复匹配的迁移前快照后再次预检，核对旧事件重放和新事件入队。详见[积分队列退版门禁与隔离演练](POINTS_SPLITS.md#迁移-26123079-的退版门禁)。
+
 ### 窗口前
 
 1. 记录已部署版本、候选版本、Host 和 Worker 目标、发布标记、服务配置和回退负责人。用候选 `pm-host --check-migrations` 比对当前库。命令只读，逐项核对版本、名称和校验值，包含基线 0。返回 2 时对照清单逐条查明差异，禁止把漂移、未知版本或丢失的历史记录当成普通新增迁移。编号允许跳号。空库须先单独初始化。
@@ -31,6 +33,8 @@
 
 - `STAGING_RECEIVER sha256=… release=…` 分别记录锁内读取的接收器文件摘要和上传的发布 SHA。运维人员应核对 SSH 强制命令实际调用的文件，默认用 `sha256sum /usr/local/libexec/proofmesh-host-deploy`。把安装接收器时的提交号设为 `RECEIVER_REV`，在仓库中用 `git show "${RECEIVER_REV:?}:deploy/proofmesh-host-deploy.sh" | sha256sum` 比对原始字节。发布 SHA 不能代替接收器版本。
 - `STAGING_MIGRATION mode=check-only` 表示即将只读检查。`mode=approved` 仅在归档目录校验通过且本地授权已转为待恢复标记后、执行迁移前输出。仍须核对授权记录、备份及最终的 `DEPLOY_OK` 和健康检查结果。缺行可能是旧版接收器或提前失败，不能据此推断已获授权或迁移成功。
+
+用 `python3 scripts/check_staging_receipt.py --release "$GITHUB_SHA" < "$UPLOAD_LOG"` 离线核对单次上传。默认比对当前检出版本的接收器文件摘要，且仅接受 `check-only`。若使用独立安装版本，以 `--receiver` 指定对应提交的可信脚本副本。只有独立审批记录明确允许本次迁移时才加 `--mode approved`，此时还会检查归档目录校验记录是否早于迁移。工具只核对日志，不发起部署或授权。重复尝试请拆开核对，只有 `compose-v1 host … healthy` 的日志缺少接收器和迁移证据。即使回执齐全，仍须单独核实授权、备份可恢复性和外部健康结果。
 
 需要改库时，运维人员在预发主机上以 root 创建 `/opt/proofmesh/.host-migration-window`，权限 `0600`，内容为本次上传使用的完整提交 SHA（单行）。授权文件由接收器所有，禁止符号链接和组或其他用户写入。它只匹配一次指定发布，SSH 上传不能开启此模式。
 

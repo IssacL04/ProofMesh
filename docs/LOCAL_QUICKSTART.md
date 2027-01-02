@@ -9,7 +9,7 @@
 [`rust/tools/pm-tools/src/local_up/`](../rust/tools/pm-tools/src/local_up/mod.rs) 模块目录），复用
 `sqlx` / `reqwest`，不引入脚本解释器，随 Rust CI 的 `fmt` / `clippy` / 测试一起受保护。
 
-不需要 `ProofMesh-Bench-725`、`ProofMesh-Bench-Lean4`、`ProofMesh-Verifier` 或 Lean 工具链。
+不需要 `ProofMesh-Bench-LAMPAS`、`ProofMesh-Bench-Lean4`、`ProofMesh-Verifier` 或 Lean 工具链。
 更完整的项目/研究台 HTTP 契约、暂停/回滚语义和四仓跨仓联调见
 [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md)；需要外部研究台固定版本的真实回归时用
 [scripts/e2e_project_workbenches.py](../scripts/e2e_project_workbenches.py)，本工具不替代它。
@@ -357,7 +357,7 @@ docker rm -f <container-id>
    [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md) 的 HTTP 契约表格为准（含公开项目只读、
    `visibility`、列表游标 `after` 等）。
 4. **接真实研究台与固定版本联调**：`local-up` 只是本地轻量冒烟；真实四仓固定 pin 回归
-   （725 运行、Lean4 草案、独立 Verifier、并发重放与篡改负向检查）仍用
+   （LAMPAS 运行、Lean4 草案、独立 Verifier、并发重放与篡改负向检查）仍用
    [scripts/e2e_project_workbenches.py](../scripts/e2e_project_workbenches.py)，先读
    [PROJECT_WORKBENCHES.md](PROJECT_WORKBENCHES.md) 的「四仓跨仓联调回归」一节。
 5. **测试保护**：`rust/tools/pm-tools/src/local_up/tests.rs` 内的单元测试覆盖参数解析（含拒绝

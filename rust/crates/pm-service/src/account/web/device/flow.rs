@@ -4,7 +4,10 @@ use crate::account::{
     caller_allows_role, sha256_hex, PatTokenService, SecretGenerator, SystemSecretGenerator,
 };
 use pm_data::{AccountAdminRepository, DataError};
-use pm_domain::{CreatePatInput, DomainError, PendingDeviceFlowRecord, PAT_MAX_ACTIVE_PER_MEMBER};
+use pm_domain::{
+    CreatePatInput, DeviceMemberGrants, DomainError, PendingDeviceFlowRecord,
+    PAT_MAX_ACTIVE_PER_MEMBER,
+};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
 
@@ -34,7 +37,12 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             ));
         }
         let handle = SystemSecretGenerator.token_urlsafe(32)?;
-        let grant = self.api.device_code().await.map_err(unavailable)?;
+        let grant = self
+            .api
+            .device_code()
+            .await
+            .inspect_err(|error| error.report("device_start"))
+            .map_err(unavailable)?;
         let handle_hash = sha256_hex(&handle);
         let record = PendingDeviceFlowRecord {
             device_code: grant.device_code,
@@ -74,6 +82,7 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             match self.api.exchange_device(&entry.device_code).await {
                 Ok(exchange) => exchange,
                 Err(err) => {
+                    err.report("device_poll");
                     // Restore on transient GitHub API blips so a network error
                     // never destroys an in-flight device login.
                     let _ = self
@@ -115,7 +124,11 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
         now: f64,
     ) -> Result<Value, DomainError> {
         let repo = &self.account.repo;
-        let Some((member, grants)) = repo
+        let Some(DeviceMemberGrants {
+            member_id: member,
+            roles: grants,
+            planner_cooldown_until,
+        }) = repo
             .provision_device_member(
                 profile.id,
                 &profile.login,
@@ -138,8 +151,14 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
         let allowed = grants.iter().cloned().collect();
         let mut issued = serde_json::Map::new();
         let mut batch = Vec::new();
+        let mut planner_denial = None;
         for role in roles {
             if !caller_allows_role(&allowed, &role) {
+                if role == "planner" && !allowed.is_empty() {
+                    planner_denial = planner_cooldown_until
+                        .filter(|until| *until > now)
+                        .map(|until| until.ceil() as i64);
+                }
                 continue;
             }
             let input = CreatePatInput {
@@ -161,11 +180,21 @@ impl<R: AccountAdminRepository> GitHubWebService<R> {
             batch.push(params);
         }
         if batch.is_empty() {
+            if let Some(until) = planner_denial {
+                return Err(DomainError::PlannerCooldown(until));
+            }
             return Err(DomainError::Forbidden("no requested role granted".into()));
         }
         repo.create_device_tokens(profile.id, &grants, &batch, PAT_MAX_ACTIVE_PER_MEMBER)
             .await
             .map_err(DataError::into_domain)?;
-        Ok(json!({"status":"approved","member_id":member,"issued":issued}))
+        let mut result = json!({"status":"approved","member_id":member,"issued":issued});
+        if let Some(until) = planner_denial {
+            result["planner_apply_error"] = json!({
+                "error": "PLANNER_APPLY_COOLDOWN",
+                "cooldown_until": until,
+            });
+        }
+        Ok(result)
     }
 }

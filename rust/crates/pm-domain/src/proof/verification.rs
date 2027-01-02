@@ -47,6 +47,16 @@ pub struct PublicVerificationJobRecord {
     pub explicit_submission: bool,
     pub result_json: Option<String>,
     pub exception_type: Option<String>,
+    /// Timing and the live remote observation are projected by the job endpoint only.
+    #[serde(skip)]
+    pub created_at_ms: Option<u64>,
+    #[serde(skip)]
+    pub settled_at_ms: Option<u64>,
+    #[serde(skip)]
+    pub remote_state: Option<String>,
+    /// Observed enqueue-to-first-lease wait, never estimated from Host time.
+    #[serde(skip)]
+    pub live_queue_wait_ms: Option<u64>,
 }
 
 /// Request to commit a verified leaf proof under row-level CAS fencing.
@@ -117,6 +127,12 @@ pub struct CommitDecompositionRequest {
     pub parent_node_id: String,
     pub agent_id: String,
     pub member_key: String,
+    /// Trusted admission context, never derived from a caller-selected agent ID.
+    /// Jobs queued by an older host carry neither exemption.
+    #[serde(default)]
+    pub authenticated_member: Option<String>,
+    #[serde(default)]
+    pub authenticated_admin: bool,
     #[serde(default)]
     pub lease_epoch: Option<i32>,
     #[serde(default)]

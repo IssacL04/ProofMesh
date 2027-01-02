@@ -3,6 +3,8 @@ use super::*;
 /// Shared router state holding the service boundaries and proxy configuration.
 #[derive(Clone)]
 pub struct AppState {
+    pub(super) olean: Option<Arc<pm_service::olean::OleanService>>,
+    profiles: Option<Arc<pm_service::profiles::ProfileService>>,
     pub(super) service: Arc<dyn ReadService>,
     pub(super) projects: Option<Arc<dyn pm_service::projects::ProjectApi>>,
     pub(super) account_service: Arc<dyn AccountControlService>,
@@ -11,6 +13,7 @@ pub struct AppState {
     pub(super) metrics: Option<Arc<dyn MetricsService>>,
     pub(super) mcp: Option<Arc<dyn McpControlService>>,
     pub(super) planner: Option<Arc<dyn PlannerControlService>>,
+    pub(super) planner_flow: Option<Arc<pm_service::planner_flow::PlannerFlow>>,
     pub(super) points: Option<Arc<pm_service::points::PointsRuntime>>,
     pub(super) settings: Option<Arc<dyn SettingsControlService>>,
     pub(super) traffic: Arc<traffic::Traffic>,
@@ -30,11 +33,26 @@ pub struct AppState {
     /// Shared secret authenticating loopback `POST /internal/verifiers/quarantine`
     /// notifications from the unified `pm-verifier-server`.
     pub(super) verifier_quarantine_token: Option<String>,
+    pub(super) formal_compute: Option<Arc<dyn pm_service::formal_compute::FormalComputeApi>>,
     /// Multi-file Lean 4 Lake merge export and receipt-settlement service.
     pub(super) multi_merge: Option<pm_service::verifier::MultiMergeService>,
 }
 
 impl AppState {
+    pub fn with_profiles(
+        mut self,
+        profiles: Option<Arc<pm_service::profiles::ProfileService>>,
+    ) -> Self {
+        self.profiles = profiles;
+        self
+    }
+
+    pub(crate) fn profiles(&self) -> Option<&pm_service::profiles::ProfileService> {
+        self.profiles
+            .as_deref()
+            .filter(|_| self.routes.contains(&RouteGroup::ClusterLive))
+    }
+
     pub fn with_points(mut self, points: Option<Arc<pm_service::points::PointsRuntime>>) -> Self {
         self.points = points;
         self
@@ -42,6 +60,11 @@ impl AppState {
 
     pub fn points(&self) -> Option<&Arc<pm_service::points::PointsRuntime>> {
         self.points.as_ref()
+    }
+
+    pub fn with_olean(mut self, service: Option<Arc<pm_service::olean::OleanService>>) -> Self {
+        self.olean = service;
+        self
     }
 
     pub fn with_github_web(
@@ -60,13 +83,16 @@ impl AppState {
     pub fn new(service: Arc<dyn ReadService>) -> Self {
         Self {
             service,
+            olean: None,
             projects: None,
+            profiles: None,
             account_service: Arc::new(UnwiredAccountControlService),
             invite_attempts: Default::default(),
             trust_proxy_hops: 0,
             metrics: None,
             mcp: None,
             planner: None,
+            planner_flow: None,
             settings: None,
             points: None,
             traffic: Arc::new(traffic::Traffic::new(TrafficConfig::default())),
@@ -80,6 +106,7 @@ impl AppState {
             maintenance_gate: Arc::new(middleware::MaintenanceGate::new()),
             maintenance_admin_lock: Arc::new(tokio::sync::Mutex::new(())),
             verifier_quarantine_token: None,
+            formal_compute: None,
             multi_merge: None,
         }
     }
@@ -91,6 +118,14 @@ impl AppState {
 
     pub fn verifier_quarantine_token(&self) -> Option<&str> {
         self.verifier_quarantine_token.as_deref()
+    }
+
+    pub fn with_formal_compute(
+        mut self,
+        service: Option<Arc<dyn pm_service::formal_compute::FormalComputeApi>>,
+    ) -> Self {
+        self.formal_compute = service;
+        self
     }
 
     pub fn with_multi_merge(
@@ -140,6 +175,15 @@ impl AppState {
     /// Wires the Phase 4 Planner write control-plane service.
     pub fn with_planner_service(mut self, planner: Option<Arc<dyn PlannerControlService>>) -> Self {
         self.planner = planner;
+        self
+    }
+
+    /// Enables Planner self-service and feedback for the selected route groups.
+    pub fn with_planner_flow(
+        mut self,
+        planner_flow: Option<Arc<pm_service::planner_flow::PlannerFlow>>,
+    ) -> Self {
+        self.planner_flow = planner_flow;
         self
     }
 

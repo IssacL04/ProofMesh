@@ -1,5 +1,20 @@
 use super::*;
 
+/// Serialize checks even when a member's first slot has not yet been created.
+pub(in crate::repo) async fn lock_prover_slots(
+    db: &mut PgConnection,
+    member: &str,
+) -> Result<(), DataError> {
+    sqlx::query(
+        "SELECT pg_advisory_xact_lock(hashtext('pm_prover_slots'),
+                 hashtext(current_schema() || ':' || lower($1)))",
+    )
+    .bind(member)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
 pub(super) async fn ensure_prover_slots(
     tx: &mut PgConnection,
     member_id: &str,
@@ -7,15 +22,7 @@ pub(super) async fn ensure_prover_slots(
     for_update: bool,
 ) -> Result<Vec<ProverInstanceRow>, DataError> {
     if for_update {
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(
-                 hashtext('pm_prover_slots'),
-                 hashtext(current_schema() || ':' || lower($1))
-             )",
-        )
-        .bind(member_id)
-        .execute(&mut *tx)
-        .await?;
+        lock_prover_slots(tx, member_id).await?;
     }
     let mut rows = fetch_prover_slots(tx, member_id, for_update).await?;
     if rows.is_empty() {
@@ -69,16 +76,39 @@ pub(super) async fn release_leased_nodes(
     agent_ids: &[String],
     caller_now: Option<f64>,
 ) -> Result<(u64, f64), DataError> {
-    let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT node_id FROM nodes
-         WHERE status = 'LEASED' AND (claimed_by = ANY($1)
-             OR ($2::text IS NOT NULL AND (claimed_by = $2 OR strpos(claimed_by, $2 || ':') = 1)))
-         ORDER BY node_id FOR UPDATE",
-    )
-    .bind(agent_ids)
-    .bind(member)
-    .fetch_all(&mut *tx)
-    .await?;
+    let mut owners: Vec<String> = agent_ids
+        .iter()
+        .map(|id| {
+            id.split(':')
+                .next()
+                .unwrap_or(id)
+                .chars()
+                .take(64)
+                .collect()
+        })
+        .collect();
+    if let Some(m) = member {
+        owners.push(m.split(':').next().unwrap_or(m).chars().take(64).collect());
+    }
+    owners.sort();
+    owners.dedup();
+    let ids: Vec<String> = if owners.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            "SELECT node_id FROM nodes
+             WHERE status = 'LEASED'
+               AND left(split_part(claimed_by, ':', 1), 64) = ANY($3)
+               AND (claimed_by = ANY($1)
+                 OR ($2::text IS NOT NULL AND (claimed_by = $2 OR strpos(claimed_by, $2 || ':') = 1)))
+             ORDER BY node_id FOR UPDATE",
+        )
+        .bind(agent_ids)
+        .bind(member)
+        .bind(&owners)
+        .fetch_all(&mut *tx)
+        .await?
+    };
     let checked_at = match caller_now {
         Some(now) => crate::lease_clock::lease_now(tx, now).await?,
         None => crate::lease_clock::primary_now(tx).await?,
@@ -101,7 +131,7 @@ pub(super) async fn release_leased_nodes(
 }
 
 /// Release nodes (node_id ASC) before sessions (session_id ASC).
-pub(super) async fn release_agents_nodes_then_sessions(
+pub(in crate::repo) async fn release_agents_nodes_then_sessions(
     tx: &mut PgConnection,
     agent_ids: &[String],
     caller_now: Option<f64>,

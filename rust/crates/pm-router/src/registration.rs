@@ -1,7 +1,9 @@
 use super::*;
 use axum::extract::Request;
-use axum::http::{header, HeaderValue, Method, Uri, Version};
+use axum::http::{header, Extensions, HeaderMap, HeaderValue, Method, StatusCode, Uri, Version};
 use axum::response::{IntoResponse, Response};
+use tower_http::compression::predicate::{Predicate, SizeAbove};
+use tower_http::compression::{CompressionLayer, CompressionLevel};
 
 mod retired_worker;
 
@@ -167,6 +169,14 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/verifiers", read_route!(routes::live::verifiers_pool))
             .route("/api/dispatch/queue", read_route!(routes::dispatch::queue));
     }
+    if state.profiles().is_some() {
+        app = app
+            .route("/api/me/profile", any(routes::profiles::mine))
+            .route(
+                "/api/profiles/{member_id}",
+                read_route_with_path!(routes::profiles::visitor),
+            );
+    }
     if routes.contains(&RouteGroup::ModelsTiers) {
         app = app.route(
             RouteGroup::ModelsTiers.path(),
@@ -182,6 +192,21 @@ pub fn build_router(state: AppState) -> Router {
             .route("/api/notices", read_route!(routes::live::agent_notices));
     }
     let has_tasks_read = routes.contains(&RouteGroup::Tasks);
+    if has_tasks_read {
+        app = app.route(
+            "/api/olean-cache/snapshots",
+            read_route!(routes::olean::list),
+        );
+    }
+    // Reserving a grant writes the quota table. Never expose it in core-read.
+    if has_tasks_read
+        && (routes.contains(&RouteGroup::Mcp) || routes.contains(&RouteGroup::AdminControl))
+    {
+        app = app.route(
+            "/api/olean-cache/snapshots/{snapshot_id}/grant",
+            post_route_with_path!(routes::olean::grant),
+        );
+    }
     let has_planner = routes.contains(&RouteGroup::Planner);
     if has_tasks_read && has_planner {
         app = app.route(
@@ -239,8 +264,12 @@ pub fn build_router(state: AppState) -> Router {
         );
     }
     if routes.contains(&RouteGroup::Mcp) {
+        // Negotiate only successful MCP replies, after charging their full JSON size.
+        let compression = CompressionLayer::new()
+            .quality(CompressionLevel::Fastest)
+            .compress_when(|status, _, _: &HeaderMap, _: &Extensions| status == StatusCode::OK);
         app = app
-            .route("/mcp", any(routes::mcp::mcp_handler))
+            .route("/mcp", any(routes::mcp::mcp_handler).layer(compression))
             .route(
                 "/api/verification-jobs",
                 post_route!(routes::mcp::enqueue_verification_job),
@@ -288,6 +317,14 @@ pub fn build_router(state: AppState) -> Router {
                 "/api/tasks/{task_id}/credits",
                 read_route_with_path!(routes::planner::task_credits),
             );
+    }
+    if state.planner_flow.is_some() {
+        if routes.contains(&RouteGroup::ProverAgents) {
+            app = app.merge(routes::planner_flow::member_routes());
+        }
+        if routes.contains(&RouteGroup::AdminControl) {
+            app = app.merge(routes::planner_flow::admin_routes());
+        }
     }
     if routes.contains(&RouteGroup::ProverAgents) || state.web.is_some() {
         app = app
@@ -355,6 +392,18 @@ pub fn build_router(state: AppState) -> Router {
             )
             .route("/api/admin/settings", any(routes::account::admin_settings))
             .route(
+                "/api/admin/olean-cache/snapshots",
+                post_route!(routes::olean::register),
+            )
+            .route(
+                "/api/admin/olean-cache/snapshots/{snapshot_id}/revoke",
+                post_route_with_path!(routes::olean::revoke),
+            )
+            .route(
+                "/api/admin/olean-cache/tasks/{task_id}/access",
+                post_route_with_path!(routes::olean::set_task_access),
+            )
+            .route(
                 "/api/admin/model-tiers",
                 read_route!(routes::model_tiers::admin_model_tiers),
             )
@@ -374,6 +423,17 @@ pub fn build_router(state: AppState) -> Router {
             "/internal/verifiers/quarantine",
             post_route!(routes::account::internal_verifier_quarantine),
         );
+        if state.formal_compute.is_some() {
+            app = app
+                .route(
+                    "/api/internal/verifiers/formal/permit",
+                    post_route!(routes::formal_compute::permit),
+                )
+                .route(
+                    "/api/internal/verifiers/formal/decide",
+                    post_route!(routes::formal_compute::decide),
+                );
+        }
     }
     if state.multi_merge().is_some() {
         app = app
@@ -391,8 +451,21 @@ pub fn build_router(state: AppState) -> Router {
             );
     }
 
+    let api_compression = CompressionLayer::new()
+        .quality(CompressionLevel::Fastest)
+        .compress_when(SizeAbove::new(512).and(
+            |status: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions| {
+                status == StatusCode::OK
+                    && !headers.contains_key(header::CONTENT_ENCODING)
+                    && headers
+                        .get(header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|ct| ct.starts_with("application/json"))
+            },
+        ));
     let middleware_state = state.clone();
     app.fallback(missing_route)
+        .layer(api_compression)
         .layer(from_fn_with_state(
             middleware_state,
             middleware::request_context,

@@ -135,12 +135,12 @@ jobs:
           print(f"verifier_commit={pin['verifier']['commit']}")
           PY
 
-      - name: Checkout pinned ProofMesh-Bench-725
+      - name: Checkout pinned ProofMesh-Bench-LAMPAS
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: ${{ steps.pins.outputs.bench_725_repo }}
           ref: ${{ steps.pins.outputs.bench_725_commit }}
-          path: _benches/ProofMesh-Bench-725
+          path: _benches/ProofMesh-Bench-LAMPAS
           persist-credentials: false
 
       - name: Checkout pinned ProofMesh-Bench-Lean4
@@ -171,7 +171,7 @@ jobs:
           manifests = [
               Path("deploy/lean4-delivery.example.json"),
               Path("_benches/ProofMesh-Bench-Lean4/bench.json"),
-              Path("_benches/ProofMesh-Bench-725/bench.json"),
+              Path("_benches/ProofMesh-Bench-LAMPAS/bench.json"),
           ]
           missing = []
           for manifest_path in manifests:
@@ -208,7 +208,7 @@ jobs:
           docker exec "${{ job.services.postgres.id }}" createdb -U proofmesh replay
           common=(
             --host rust/target/debug/pm-host
-            --bench-725 _benches/ProofMesh-Bench-725
+            --bench-725 _benches/ProofMesh-Bench-LAMPAS
             --bench-lean4 _benches/ProofMesh-Bench-Lean4
             --verifier _benches/ProofMesh-Verifier
           )

@@ -55,6 +55,7 @@ struct UpstreamPoolReply {
 }
 
 const POOL_CACHE_TTL: Duration = Duration::from_secs(2);
+const POOL_FAILURE_BACKOFF: Duration = Duration::from_secs(3);
 const POOL_FETCH_TIMEOUT: Duration = Duration::from_millis(500);
 const MAX_POOL_RESPONSE_BYTES: usize = 1_048_576;
 
@@ -144,7 +145,12 @@ impl ExternalVerifierPoolClient {
         let cell = {
             let mut guard = self.cache.lock().await;
             if guard.get().is_some_and(|sample| {
-                sample.snapshot.is_none() || sample.completed.elapsed() >= POOL_CACHE_TTL
+                let ttl = if sample.snapshot.is_some() {
+                    POOL_CACHE_TTL
+                } else {
+                    POOL_FAILURE_BACKOFF
+                };
+                sample.completed.elapsed() >= ttl
             }) {
                 *guard = Arc::default();
             }

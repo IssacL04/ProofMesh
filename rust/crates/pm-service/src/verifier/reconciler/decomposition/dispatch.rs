@@ -5,7 +5,7 @@ use super::{validation::validate_new_submission, ExternalVerifierBridge, InlineP
 use crate::metrics::{ImportPath, ImportProfile};
 use crate::verifier::{
     assembly::assemble_glue_obligation,
-    client::{VerifierLeanPayload, VerifierRequestEnvelope},
+    client::{is_confirmed_unsent, VerifierLeanPayload, VerifierRequestEnvelope},
     is_lean_l1_capability, McpDecompositionDispatchInput, McpDecompositionOutcome,
 };
 use pm_data::{DataError, ExternalVerifierRepository};
@@ -151,6 +151,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         // 4. Enforce active lease, epoch/version match, attempt budget, and
         //    `hole_dependencies` subset check before burning Lean compile time.
         validate_new_submission(req, &ctx, now)?;
+        // Replay must remain possible even if the policy has changed. New
+        // splits fail before reserving verification capacity. Settlement
+        // repeats the check under the task lock.
+        let first_proof = self
+            .repo
+            .preflight_first_proof(req)
+            .await
+            .map_err(DataError::into_domain)?;
+        self.repo
+            .preflight_split(&ctx.leaf.task_id, req)
+            .await
+            .map_err(DataError::into_domain)?;
 
         // 5. Assemble standalone Lean 4 glue obligation & require trusted verifier.
         let assembled = assemble_glue_obligation(
@@ -215,6 +227,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
             allow_sorry: false,
             submitter_member_id: Some(input.commit_req.member_key.clone()),
         };
+        self.api.preflight_lean_payload(&lean_payload)?;
 
         // 6. Reserve DB row before sending outbound request to trusted verifier.
         let mut reserved = self
@@ -239,6 +252,7 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                 verifier_request_json: req_json.clone(),
                 lease_ttl_seconds: input.commit_req.lease_ttl_seconds,
                 now: now + dispatch_started.elapsed().as_secs_f64(),
+                ..Default::default()
             })
             .await
             .map_err(DataError::into_domain)?;
@@ -268,26 +282,52 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         // Only the reservation winner spends draft capacity. Freeze the chosen
         // IDs and formal hash together before any formal request can escape.
         let mut profile = ImportProfile::classify(&assembled.effective_imports);
-        let ids = self.auto_close_candidates(&ctx, &input.commit_req).await;
+        // Semantic admission must see the original children. In particular
+        // never let draft auto-close erase a trivial candidate before audit.
+        let mut ids = if ctx.leaf.backend == "lean"
+            && !input.commit_req.children.is_empty()
+            && crate::verifier::assembly::semantic_probe_enabled(&assembled.effective_imports)
+        {
+            Vec::new()
+        } else {
+            self.auto_close_candidates(&ctx, &input.commit_req).await
+        };
+        let req = &input.commit_req;
+        // A complete rewrite goes through trusted direct proof verification
+        // and creates no children. A partial rewrite must never silently drop
+        // the submitter's mandatory first lease, even after a draft hit.
+        if first_proof && (!req.shared_child_ids.is_empty() || ids.len() < req.children.len()) {
+            ids.retain(|id| req.keep_child_id.as_ref() != Some(id));
+        }
         if !ids.is_empty() {
             let plan = InlinePlan {
                 original: input.commit_req,
                 auto_close: ids,
             };
-            // Inlining adds helpers and bindings. Keep the already reserved
-            // original plan if the optional rewrite exceeds the 2 MiB single-node limit.
-            if let Ok((rewritten, candidate)) = plan.assemble(&ctx) {
-                let request = &mut lean_payload.request;
+            // Only replace the reserved original if the rewritten payload also fits.
+            let inline = plan.assemble(&ctx).and_then(|(_, candidate)| {
+                let mut request = lean_payload.request.clone();
                 request.request_id = format!("pminline-{}", &job_id[3..]);
-                if rewritten.children.is_empty() && rewritten.shared_child_ids.is_empty() {
-                    request.bench_id = crate::verifier::LEAN4_BENCH_ID.into();
-                }
                 request.content_sha256 = candidate.content_sha256;
-                profile = ImportProfile::classify(&candidate.effective_imports);
-                lean_payload.source = candidate.source;
-                lean_payload.signatures = vec![candidate.signature];
-                lean_payload.allowed_imports = candidate.allowed_imports;
-                req_json = json!(request).to_string();
+                let payload = VerifierLeanPayload {
+                    request,
+                    source: candidate.source,
+                    signatures: vec![candidate.signature],
+                    allowed_imports: candidate.allowed_imports,
+                    target_module: None,
+                    allow_sorry: false,
+                    submitter_member_id: lean_payload.submitter_member_id.clone(),
+                };
+                self.api.preflight_lean_payload(&payload)?;
+                Ok((
+                    payload,
+                    ImportProfile::classify(&candidate.effective_imports),
+                ))
+            });
+            if let Ok((payload, inline_profile)) = inline {
+                lean_payload = payload;
+                profile = inline_profile;
+                req_json = json!(lean_payload.request).to_string();
                 reserved.record = self
                     .repo
                     .replace_decomposition_plan(
@@ -309,13 +349,18 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
         self.import_metrics.record(ImportPath::Decompose, profile);
         match self.api.enqueue_trusted_lean(&lean_payload).await {
             Ok(_) => {}
-            Err(_) if lean_payload.request.request_id.starts_with("pminline-") => {
+            Err(err)
+                if lean_payload.request.request_id.starts_with("pminline-")
+                    && (matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
+                        || is_confirmed_unsent(&err)) =>
+            {
                 let public = self
                     .settle_inline_plan(
                         &reserved.record,
                         &lean_payload.request,
                         false,
                         None,
+                        &pm_domain::VerificationMetrics::default(),
                         now + dispatch_started.elapsed().as_secs_f64(),
                     )
                     .await?;
@@ -333,29 +378,29 @@ impl<R: ExternalVerifierRepository> ExternalVerifierBridge<R> {
                     .await;
             }
             Err(err) => {
-                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_)) {
-                    let _ = self
-                        .repo
+                if matches!(err, DomainError::BadRequest(_) | DomainError::Conflict(_))
+                    || is_confirmed_unsent(&err)
+                {
+                    self.repo
                         .abort_reserved_external_job(
                             &job_id,
                             &ctx.leaf.node_id,
                             ctx.leaf.lease_epoch,
                         )
-                        .await;
+                        .await
+                        .map_err(DataError::into_domain)?;
                     return Err(err);
                 }
-                match self.api.poll_trusted_status(&lean_payload.request).await {
+                match self.api.probe_trusted_status(&lean_payload.request).await {
                     Ok(_) => {}
-                    Err(DomainError::NotFound(_)) => {
-                        let _ = self
-                            .repo
-                            .abort_reserved_external_job(
-                                &job_id,
-                                &ctx.leaf.node_id,
-                                ctx.leaf.lease_epoch,
-                            )
-                            .await;
-                        return Err(err);
+                    Err(probe_err) if is_confirmed_unsent(&probe_err) => {
+                        self.complete_permanent_mcp_fault(
+                            reserved.record,
+                            "decomposition request was not sent",
+                            now + dispatch_started.elapsed().as_secs_f64(),
+                        )
+                        .await?;
+                        return Err(probe_err);
                     }
                     Err(probe_err) => {
                         tracing::warn!(

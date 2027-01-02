@@ -27,11 +27,38 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
         Err(DataError::Unavailable("proof quota unavailable".into()))
     }
 
+    async fn claim_node_scoped(
+        &self,
+        req: &ClaimNodeRequest,
+        eligible: &SkeletonEligibility<'_>,
+        scope: Option<&PlannerLeaseScope>,
+    ) -> Result<ClaimedNodeLease, DataError> {
+        if scope.is_some() {
+            return Err(DataError::Unavailable(
+                "planner lease scope unavailable".into(),
+            ));
+        }
+        self.claim_node(req, eligible).await
+    }
+
     async fn claim_node(
         &self,
         req: &ClaimNodeRequest,
         eligible: &SkeletonEligibility<'_>,
     ) -> Result<ClaimedNodeLease, DataError>;
+
+    async fn claim_next_node_scoped(
+        &self,
+        req: &ClaimNextNodeRequest,
+        scope: Option<&PlannerLeaseScope>,
+    ) -> Result<Option<ClaimedNodeLease>, DataError> {
+        if scope.is_some() {
+            return Err(DataError::Unavailable(
+                "planner lease scope unavailable".into(),
+            ));
+        }
+        self.claim_next_node(req).await
+    }
 
     async fn claim_next_node(
         &self,
@@ -40,6 +67,19 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
 
     async fn current_schedule_mode(&self, _now: f64) -> Result<String, DataError> {
         Ok("normal".into())
+    }
+
+    async fn renew_lease_scoped(
+        &self,
+        req: &RenewLeaseRequest,
+        scope: Option<&PlannerLeaseScope>,
+    ) -> Result<LeaseStatusRecord, DataError> {
+        if scope.is_some() {
+            return Err(DataError::Unavailable(
+                "planner lease scope unavailable".into(),
+            ));
+        }
+        self.renew_lease(req).await
     }
 
     async fn renew_lease(&self, req: &RenewLeaseRequest) -> Result<LeaseStatusRecord, DataError>;
@@ -103,6 +143,19 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
         now: f64,
     ) -> Result<Vec<MemberLeaseItem>, DataError>;
 
+    async fn save_checkpoint_scoped(
+        &self,
+        req: &SaveCheckpointRequest,
+        scope: Option<&PlannerLeaseScope>,
+    ) -> Result<SaveCheckpointOutcome, DataError> {
+        if scope.is_some() {
+            return Err(DataError::Unavailable(
+                "planner lease scope unavailable".into(),
+            ));
+        }
+        self.save_checkpoint(req).await
+    }
+
     async fn save_checkpoint(
         &self,
         req: &SaveCheckpointRequest,
@@ -152,6 +205,14 @@ pub trait NodeWriteRepository: McpReadRepository + Send + Sync {
         job_id: &str,
         now: f64,
     ) -> Result<Option<PublicVerificationJobRecord>, DataError>;
+
+    /// Only for explicit evidence reads after the caller was authorized against this job.
+    async fn get_refutation_source(
+        &self,
+        _job: &PublicVerificationJobRecord,
+    ) -> Result<Option<String>, DataError> {
+        Ok(None)
+    }
 
     /// Atomically commit a verified leaf proof under row-level CAS fencing.
     async fn commit_verified_proof(

@@ -3,14 +3,18 @@
 //!
 //! Strictly I/O-free and framework-free.
 
+mod guidance;
 mod node;
+mod quota;
 mod replan;
 mod task;
 #[cfg(test)]
 mod tests;
 mod validation;
 
+pub use guidance::*;
 pub use node::*;
+pub use quota::*;
 pub use replan::*;
 pub use task::*;
 pub use validation::*;
@@ -29,13 +33,28 @@ pub struct RuntimeSettingRecord {
     pub version: i64,
 }
 
-/// An operator-owned boolean setting, including its durable edit version.
+pub const PLANNER_HOURLY_TASK_LIMIT_DEFAULT: &str = "planner_hourly_task_limit_default";
+pub const DEFAULT_PLANNER_HOURLY_LIMIT: i32 = 2;
+pub const MAX_PLANNER_HOURLY_LIMIT: i32 = 1_000_000;
+
+/// An operator-owned setting, including its durable edit version.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AdminSetting {
-    pub value: bool,
-    pub startup: bool,
+pub struct AdminSetting<T = bool> {
+    pub value: T,
+    pub startup: T,
     pub overridden: bool,
     pub version: i64,
+}
+
+impl<T: Into<serde_json::Value>> AdminSetting<T> {
+    pub fn into_json_setting(self) -> AdminSetting<serde_json::Value> {
+        AdminSetting {
+            value: self.value.into(),
+            startup: self.startup.into(),
+            overridden: self.overridden,
+            version: self.version,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -88,10 +107,9 @@ pub struct NodeOwnershipRecord {
     pub co_planners: Vec<String>,
 }
 
-/// Mirror `service.py::assert_can_manage_task`: admins and unnamed Host tokens
-/// may manage any task; named planners may manage unowned tasks or tasks they
-/// own/co-plan, and only the owner (or admin/Host token) may change membership
-/// (`owner_planner` / `co_planners`).
+/// Named planners may manage unowned tasks and tasks they own or co-plan.
+/// Membership also grants access to private snapshots. Only the existing
+/// owner, an admin or an unnamed Host token can change it.
 pub fn check_can_manage_task(
     actor: &PlannerActor,
     owner_planner: Option<&str>,
@@ -101,18 +119,13 @@ pub fn check_can_manage_task(
     if !matches!(actor.role.as_str(), "admin" | "planner") {
         return Err(DomainError::Forbidden("planner role required".into()));
     }
-    if actor.role == "admin" || actor.member_id.is_none() {
-        return Ok(());
-    }
-    let Some(owner) = owner_planner else {
-        // Unowned legacy/host task: any named planner may manage (matches Web UI canManageTask).
+    let Some(member) = actor.member_id.as_deref() else {
         return Ok(());
     };
-    let member = actor.member_id.as_deref().unwrap_or_default();
-    if member == owner {
+    if actor.role == "admin" || owner_planner == Some(member) {
         return Ok(());
     }
-    if !change_members && co_planners.iter().any(|co| co == member) {
+    if !change_members && (owner_planner.is_none() || co_planners.iter().any(|co| co == member)) {
         return Ok(());
     }
     Err(DomainError::Forbidden(if change_members {

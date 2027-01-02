@@ -13,12 +13,18 @@ pub const DECOMPOSITION_GUIDANCE: &str = "Before decomposing, inspect task failu
     prove directly with submit_proof if possible. Never copy the parent, use bare True/False/⊤/⊥ \
     as children, or extend a same-shape chain past three nodes including its start. \
     On REFLECTOR_* rejection, stop retrying that split and report the blocker. \
-    Renaming is not progress. This is a self-check, not a separate tool call.";
+    Renaming is not progress. This is a self-check, not a separate tool call.\n\
+    First proof (opt-in tasks only): unless exempt, retain a new non-chore child using keep_child_id in refinement \
+    or keep_hole and default_difficulty=normal/hard in skeleton. Use keep_fallback=rollback. \
+    Prove the retained child with submit_proof before the deadline (default 2 hours). Other new \
+    children stay STAGED until formal verification. Releasing or losing the lease rolls back the split.";
 
 pub(super) const PLANNER_REFLECTOR: &str = "Planner: before assigning or replanning a split, \
     compare each child with the parent and ancestors. State what becomes easier, which assumptions \
     remain and how the children prove the parent. If progress is unclear, keep verified work, \
-    record the gap and change strategy. Never execute replan_node just to clear a rejection.";
+    record the gap and change strategy. Never execute replan_node just to clear a rejection. \
+    Keep all subgoals inside their parent using decompose_node with checked glue (multi_file for large trees). \
+    Never pause the parent and use manage_task(action='create') or task notes to simulate a split.";
 
 /// 13 canonical orthogonal MCP tools visible to Prover / Researcher / Instance
 /// (and inherited by Planner / Admin). Shared tools (`list_work`, `inspect_task`,
@@ -59,16 +65,19 @@ pub const INTERNAL_PROVER_TOOLS: &[&str] = &[
     "search_verified_lemmas",
     "list_failure_history",
     "list_open_nodes",
+    "list_task_catalog",
     "list_active_leases",
     "claim_next_node",
     "claim_node",
     "verify_draft",
+    "verify_refutation",
     "submit_proof",
     "get_verification_job",
     "submit_skeleton",
     "submit_refinement",
     "save_checkpoint",
     "report_failure",
+    "release_lease",
     "release_after_submit",
     "renew_lease",
     "request_preemption",
@@ -104,6 +113,7 @@ pub const INTERNAL_PLANNER_TOOLS: &[&str] = &[
 pub const INTERNAL_ADMIN_TOOLS: &[&str] = &["publish_global_notice", "revoke_global_notice"];
 
 pub const FAILURE_CLASSES: &[&str] = &[
+    "TAUTOLOGICAL_SPLIT",
     "STATEMENT_FALSE",
     "HYPOTHESIS_WEAK",
     "MISSING_HYPOTHESIS",

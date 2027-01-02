@@ -1,5 +1,14 @@
 use serde::{Deserialize, Serialize};
 
+/// Non-admin Planner and fallback terms for other tasks. Host-derived only.
+#[derive(Debug, Clone)]
+pub struct PlannerLeaseScope {
+    pub member_id: String,
+    pub prover_ttl: f64,
+    pub initial_activity_ttl: f64,
+    pub prover_limit: Option<i64>,
+}
+
 /// Active node lease returned by `claim_node` / `claim_next_node`.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct ClaimedNodeLease {
@@ -31,6 +40,8 @@ pub struct ClaimNodeRequest {
     pub node_id: String,
     pub agent_id: String,
     pub member_key: String,
+    #[serde(skip)]
+    pub claim_token_id: Option<String>,
     pub model_id: String,
     pub model_family: String,
     pub harness: String,
@@ -79,11 +90,20 @@ pub struct ClaimNextNodeRequest {
     /// Every listed tag must be present on the task.
     #[serde(default)]
     pub required_tags: Vec<String>,
+    /// Automatic dispatch preferences are checked again on the primary.
+    #[serde(default)]
+    pub difficulty: Option<String>,
+    #[serde(default)]
+    pub max_failures: Option<i64>,
+    #[serde(default)]
+    pub max_lease_epoch: Option<i32>,
     /// Preview-ranked node IDs with observed versions. SQL revalidates every row.
     #[serde(default)]
     pub candidates: Vec<ClaimCandidate>,
     pub agent_id: String,
     pub member_key: String,
+    #[serde(skip)]
+    pub claim_token_id: Option<String>,
     pub model_id: String,
     pub model_family: String,
     pub harness: String,

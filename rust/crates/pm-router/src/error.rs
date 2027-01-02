@@ -18,6 +18,8 @@ pub struct ApiError {
     status: StatusCode,
     code: String,
     message: Option<String>,
+    /// Only server-produced, typed business errors may populate this field.
+    details: Option<Box<serde_json::Value>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -33,6 +35,7 @@ impl ApiError {
             status,
             code: code.into(),
             message: None,
+            details: None,
         }
     }
 
@@ -74,6 +77,10 @@ impl ApiError {
         Self::new(StatusCode::CONFLICT, code)
     }
 
+    pub fn too_many_requests(code: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, code)
+    }
+
     pub fn payload_too_large(code: impl Into<String>) -> Self {
         Self::new(StatusCode::PAYLOAD_TOO_LARGE, code)
     }
@@ -104,10 +111,23 @@ impl From<DomainError> for ApiError {
             pm_domain::ClientErrorKind::Forbidden => StatusCode::FORBIDDEN,
             pm_domain::ClientErrorKind::NotFound => StatusCode::NOT_FOUND,
             pm_domain::ClientErrorKind::Conflict => StatusCode::CONFLICT,
+            pm_domain::ClientErrorKind::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
             pm_domain::ClientErrorKind::ServiceUnavailable => StatusCode::SERVICE_UNAVAILABLE,
             pm_domain::ClientErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        if projection.redacted_for_client {
+        if !projection.redacted_for_client {
+            for (structured_code, _) in pm_domain::PMEV_STRUCTURED_ERROR_CODES {
+                if let Some(rest) = projection.client_message.strip_prefix(structured_code) {
+                    let detail = pm_domain::clean_pmev_structured_detail(rest);
+                    let err = Self::new(status, structured_code);
+                    return if detail.is_empty() {
+                        err
+                    } else {
+                        err.with_message(detail)
+                    };
+                }
+            }
+        } else {
             // Internal/SQL/credential/path details stay in the structured server
             // log (carrying request_id via the active `pm_req` span) while the
             // client only receives a stable machine-readable code (#807 / #876).
@@ -118,7 +138,18 @@ impl From<DomainError> for ApiError {
                 "sanitized API error"
             );
         }
-        Self::new(status, projection.client_message)
+        let mut api = Self::new(status, projection.client_message);
+        api.details = match value {
+            DomainError::PlannerTaskRateLimited(quota) => Some(Box::new(quota.rate_limit_error())),
+            DomainError::PlannerCooldown(until) => Some(Box::new(serde_json::json!({
+                "error": api.code(),
+                "cooldown_until": until,
+                "retry_after_seconds": until.saturating_sub(crate::extract::now_seconds() as i64).max(0),
+                "feedback_url": "/account?tab=feedback",
+            }))),
+            _ => None,
+        };
+        api
     }
 }
 
@@ -128,7 +159,20 @@ impl IntoResponse for ApiError {
             error: &self.code,
             message: self.message.as_deref(),
         };
-        let mut response = Json(body).into_response();
+        let mut response = if let Some(details) = self.details {
+            let retry = details
+                .get("retry_after_seconds")
+                .and_then(serde_json::Value::as_u64);
+            let mut response = Json(details).into_response();
+            if let Some(seconds) = retry.filter(|seconds| *seconds > 0) {
+                response
+                    .headers_mut()
+                    .insert(axum::http::header::RETRY_AFTER, seconds.into());
+            }
+            response
+        } else {
+            Json(body).into_response()
+        };
         *response.status_mut() = self.status;
         response.headers_mut().insert(
             axum::http::header::CONTENT_TYPE,
@@ -196,6 +240,56 @@ mod tests {
             StatusCode::UNPROCESSABLE_ENTITY
         );
         assert_eq!(ApiError::unprocessable("bad_body").code(), "bad_body");
+    }
+
+    #[tokio::test]
+    async fn planner_error_responses_keep_quota_and_cooldown_metadata() {
+        use http_body_util::BodyExt;
+
+        let until = crate::extract::now_seconds() as i64 + 3600;
+        for (error, status, code) in [
+            (
+                DomainError::PlannerTaskRateLimited(pm_domain::PlannerQuota {
+                    hourly_task_limit: 0,
+                    hourly_task_limit_overridden: true,
+                    used_in_last_hour: 2,
+                    remaining_this_hour: 0,
+                    next_reset_in_secs: 0,
+                }),
+                StatusCode::TOO_MANY_REQUESTS,
+                "PLANNER_TASK_RATE_LIMITED",
+            ),
+            (
+                DomainError::PlannerCooldown(until),
+                StatusCode::FORBIDDEN,
+                "PLANNER_APPLY_COOLDOWN",
+            ),
+            (
+                DomainError::FeedbackLimit,
+                StatusCode::TOO_MANY_REQUESTS,
+                "FEEDBACK_RATE_LIMITED",
+            ),
+        ] {
+            let response = ApiError::from(error).into_response();
+            assert_eq!(response.status(), status);
+            assert_eq!(response.headers()["cache-control"], "no-store");
+            assert_eq!(
+                response.headers().contains_key("retry-after"),
+                status == StatusCode::FORBIDDEN
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"], code);
+            if status == StatusCode::FORBIDDEN {
+                assert_eq!(body["cooldown_until"], until);
+                assert!(body["retry_after_seconds"].as_i64().unwrap() > 0);
+                assert_eq!(body["feedback_url"], "/account?tab=feedback");
+            } else if code == "PLANNER_TASK_RATE_LIMITED" {
+                assert_eq!(body["limit_per_hour"], 0);
+                assert_eq!(body["retry_after_seconds"], 0);
+                assert!(body["ai_hint"].as_str().unwrap().contains("恢复配额"));
+            }
+        }
     }
 
     #[tokio::test]
@@ -287,5 +381,34 @@ mod error_sanitization_tests {
         ));
         assert_eq!(token_err.status(), StatusCode::FORBIDDEN);
         assert_eq!(token_err.code(), "forbidden");
+    }
+
+    #[tokio::test]
+    async fn pmev_structured_error_codes_preserve_wire_code_and_strip_uncommitted_marker() {
+        use http_body_util::BodyExt;
+
+        let unavail = ApiError::from(pm_domain::format_pmev_unavailable_error(
+            "beta_dag upstream unavailable",
+            true,
+        ));
+        assert_eq!(unavail.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(unavail.code(), "pmev_grayscale_unavailable");
+        let resp = unavail.into_response();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["error"], "pmev_grayscale_unavailable");
+        assert_eq!(json["message"], "beta_dag upstream unavailable");
+
+        let def_budget = ApiError::from(DomainError::BadRequest(
+            "definitions_budget_exceeded: total definitions source exceeds 2 MiB".into(),
+        ));
+        assert_eq!(def_budget.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(def_budget.code(), "definitions_budget_exceeded");
+
+        let manifest_rej = ApiError::from(DomainError::BadRequest(
+            "manifest_rejected: module GrayWork.Defs is outside Mode-M".into(),
+        ));
+        assert_eq!(manifest_rej.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(manifest_rej.code(), "manifest_rejected");
     }
 }

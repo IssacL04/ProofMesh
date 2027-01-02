@@ -82,6 +82,8 @@ impl fmt::Debug for HostConfig {
             .field("open_registration", &self.open_registration)
             .field("github_origin", &self.github_origin)
             .field("github_client_id", &self.github_client_id)
+            .field("olean_cache_configured", &self.olean_cache_token.is_some())
+            .field("olean_grants_per_hour", &self.olean_grants_per_hour)
             .field(
                 "github_client_secret",
                 &self.github_client_secret.as_ref().map(|_| "[REDACTED]"),
@@ -130,8 +132,21 @@ impl fmt::Debug for HostConfig {
                 "max_active_leases_per_planner",
                 &self.max_active_leases_per_planner,
             )
+            .field("pmev_admission", &self.pmev_admission)
+            .field(
+                "pmev_max_member_large_inflight",
+                &self.pmev_max_member_large_inflight,
+            )
+            .field(
+                "pmev_max_global_dag_inflight",
+                &self.pmev_max_global_dag_inflight,
+            )
             .field("planner_can_create_tasks", &self.planner_can_create_tasks)
             .field("external_verifier", &self.external_verifier)
+            .field(
+                "router_notifications",
+                &self.verifier_router_terminal_token.is_some(),
+            )
             .field("delivery_verifiers", &self.delivery_verifiers)
             .field(
                 "verifier_quarantine_token",
@@ -140,6 +155,7 @@ impl fmt::Debug for HostConfig {
                     .as_ref()
                     .map(|_| "[REDACTED]"),
             )
+            .field("formal_compute_enabled", &self.formal_compute.is_some())
             .field("multi_merge", &self.multi_merge)
             .finish()
     }

@@ -28,6 +28,9 @@ pub(super) async fn select_next_claim_candidate_batch(
         .bind(checked_at)
         .bind(&req.member_key)
         .bind((cooldown_secs > 0).then_some(f64::from(cooldown_secs)))
+        .bind(req.difficulty.as_deref())
+        .bind(req.max_lease_epoch)
+        .bind(req.max_failures)
         .fetch_optional(db)
         .await
 }
@@ -120,7 +123,7 @@ FOR UPDATE";
 // serialize with claims without deadlocking against `update_task_policy` or
 // `nodes -> tasks` planner/verification transactions.
 pub(super) const LOCK_TASK_FOR_CLAIM_SHARE: &str = "
-SELECT status, dispatch_enabled, tags
+SELECT status, dispatch_enabled, tags, owner_planner, co_planners
 FROM tasks
 WHERE task_id = $1
 FOR SHARE";
@@ -162,7 +165,8 @@ WHERE node_id = $2 AND lease_epoch = $3 AND outcome = 'ACTIVE'";
 // Both branches must apply exactly the same dispatch filters. Only the first
 // takes a row lock. On a miss the second reports the earliest retry time,
 // without locking cooled nodes or preventing another member from taking them.
-const CLAIMABLE_NODES: &str = "
+const CLAIMABLE_NODES: &str = concat!(
+    "
 FROM nodes n
 JOIN tasks t USING(task_id)
 JOIN selected s ON s.node_id=n.node_id AND s.version=n.version
@@ -177,6 +181,11 @@ CROSS JOIN LATERAL (
 ) cooldown
 WHERE t.status = 'ACTIVE'
   AND t.dispatch_enabled = 1
+  AND ($11::text IS NULL OR n.difficulty = $11)
+  AND ($12::integer IS NULL OR n.lease_epoch <= $12)
+  AND ($13::bigint IS NULL OR ",
+    include_str!("../../local_stuck.sql"),
+    " <= $13)
   AND ($3::text[] IS NULL OR n.task_id = ANY($3))
   AND NOT (n.task_id = ANY($4::text[]))
   AND NOT EXISTS (
@@ -187,6 +196,7 @@ WHERE t.status = 'ACTIVE'
   )
   AND ((n.status = 'OPEN' AND (n.session_deadline_at IS NULL OR n.session_deadline_at > $8))
        OR (n.status = 'LEASED' AND n.lease_expires_at <= $8))
+  AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id)
   AND n.dispatch_paused = 0
   AND (
       cardinality($6::text[]) = 0
@@ -214,7 +224,8 @@ WHERE t.status = 'ACTIVE'
       ) AS dep(dep_id)
       LEFT JOIN nodes dn ON dn.node_id = dep.dep_id
       WHERE dn.node_id IS NULL OR dn.status NOT IN ('VERIFIED', 'DECOMPOSED')
-  )";
+  )"
+);
 
 static SELECT_NEXT_CLAIM_CANDIDATE_SKIP_LOCKED: std::sync::LazyLock<String> =
     std::sync::LazyLock::new(|| {
@@ -310,6 +321,7 @@ WHERE n.task_id = $1
   ))
   AND n.dispatch_paused = 0
   AND (n.status = 'OPEN' OR (n.status = 'LEASED' AND n.lease_expires_at <= $2))
+  AND NOT EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=n.node_id)
   AND NOT EXISTS (
       SELECT 1 FROM nodes c
       WHERE c.parent_node_id = n.node_id AND c.status <> 'PRUNED'

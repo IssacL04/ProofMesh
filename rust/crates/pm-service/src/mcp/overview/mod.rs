@@ -144,6 +144,7 @@ pub(super) fn build_task_overview_payload_with_options(
         paused_count,
         pending_replan_proposals: bundle.pending_proposals.len() as i64,
         recent_activity_at: None,
+        ..Default::default()
     };
     let summary_nodes: Vec<NodeSummaryRecord> = bundle
         .nodes
@@ -279,25 +280,7 @@ pub(super) fn build_task_overview_payload_with_options(
     let notes_json: Vec<Value> = bundle
         .recent_notes
         .iter()
-        .map(|note| {
-            let content = crate::workbench::spotlight_note_content(
-                &note.content,
-                &note.authority,
-                &note.kind,
-                &delimiter,
-            );
-            json!({
-                "note_id": note.note_id,
-                "task_id": note.task_id,
-                "node_id": note.node_id,
-                "author_member": note.author_member,
-                "author_role": note.author_role,
-                "kind": note.kind,
-                "authority": note.authority,
-                "content": content,
-                "created_at": note.created_at,
-            })
-        })
+        .map(|note| super::spotlight::note_payload(note, &delimiter))
         .collect();
 
     let exploration = match &bundle.exploration {

@@ -174,6 +174,7 @@ pub(in super::super) async fn replan_node(
     let now = crate::lease_clock::lease_now(&mut tx, req.now)
         .await
         .map_err(DataError::into_domain)?;
+    crate::repo::points_outbox::invalidate_replanned_splits(&mut tx, &subtree_ids).await?;
     // Close any active contribution sessions on the target node and all pruned descendants.
     sqlx::query(
         "UPDATE contribution_sessions
@@ -213,6 +214,7 @@ pub(in super::super) async fn replan_node(
                 claimed_by=NULL,lease_started_at=NULL,lease_expires_at=NULL,initial_activity_deadline_at=NULL,
                 session_deadline_at=NULL,max_verify_attempts=NULL,token_budget=NULL,
                 verify_attempts_used=0,glue_proof=NULL,glue_helpers='',
+                contributor=NULL,split_author_member=NULL,
                 verified_body=NULL,verified_helpers='',draft_checkpoint=NULL,
                 first_false_family=NULL,first_false_version=NULL
          WHERE node_id=$1 AND version=$2

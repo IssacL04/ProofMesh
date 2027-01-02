@@ -23,10 +23,14 @@ use tokio::sync::Barrier;
 
 #[path = "pg_queue_integration/child_ids.rs"]
 mod child_ids;
+#[path = "pg_queue_integration/contributions.rs"]
+mod contributions;
 #[path = "pg_queue_integration/external_job_storage.rs"]
 mod external_job_storage;
 #[path = "pg_queue_integration/external_verifier_retention.rs"]
 mod external_verifier_retention;
+#[path = "pg_queue_integration/first_proof.rs"]
+mod first_proof;
 #[path = "pg_queue_integration/lease_extension.rs"]
 mod lease_extension;
 #[path = "pg_queue_integration/lock_order.rs"]
@@ -45,6 +49,8 @@ fn test_dsn() -> Option<String> {
     }
 }
 
+#[path = "pg_queue_integration/fault_cooldown.rs"]
+mod fault_cooldown;
 #[path = "pg_queue_integration/reclaim.rs"]
 mod reclaim;
 
@@ -403,6 +409,7 @@ fn external_reserve_req(
         verifier_request_json: "{}".into(),
         lease_ttl_seconds: 1200.0,
         now,
+        ..Default::default()
     }
 }
 

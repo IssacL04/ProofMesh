@@ -23,7 +23,7 @@ use super::{
 };
 use crate::error::ApiError;
 use crate::extract::{credentials, now_seconds};
-use crate::routes::{github, json_response};
+use crate::routes::{github, json_response, validated_json_response_ignoring_fields};
 use crate::AppState;
 
 const CREATE_TASK_ALLOWED_KEYS: &[&str] = &[
@@ -76,10 +76,9 @@ pub(super) async fn handle_create_task_inner(state: AppState, request: Request) 
         Ok(auth) => auth,
         Err(err) => return ApiError::from(err).into_response(),
     };
-    let actor = match auth.to_planner_actor() {
-        Ok(actor) => actor,
-        Err(err) => return ApiError::from(err).into_response(),
-    };
+    if let Err(err) = auth.to_planner_actor() {
+        return ApiError::from(err).into_response();
+    }
 
     let map = match read_buffered_object(request).await {
         Ok(map) => map,
@@ -94,7 +93,7 @@ pub(super) async fn handle_create_task_inner(state: AppState, request: Request) 
         Err(err) => return err.into_response(),
     };
 
-    match planner.create_task(&actor, input).await {
+    match planner.create_authenticated_task(&auth, input).await {
         Ok(created) => {
             // Mirror `proofmesh/service.py::create_task` which returns `get_task_overview(task_id)`.
             let payload = match state
@@ -339,7 +338,7 @@ pub async fn task_credits(
         return ApiError::from(err).into_response();
     }
     match planner.task_credits(&task_id).await {
-        Ok(payload) => json_response(&payload),
+        Ok(payload) => validated_json_response_ignoring_fields(&payload, &[], request.headers()),
         Err(err) => ApiError::from(err).into_response(),
     }
 }

@@ -184,12 +184,14 @@ async fn run_single_workload(
                         DataError::PoolTimeout(_) => "pool_timeout",
                         DataError::Conflict(_) | DataError::ReclaimCooldown(_) => "conflict",
                         DataError::InvalidInput(_) => "invalid_input",
-                        DataError::Forbidden(_) => "forbidden",
+                        DataError::Forbidden(_) | DataError::PlannerCooldown(_) => "forbidden",
+                        DataError::FeedbackLimit => "rate_limited",
                         DataError::Unavailable(_) => "unavailable",
                         DataError::NotFound(_) => "not_found",
                         DataError::Decode(_) => "decode",
                         DataError::Query(_) => "query",
                         DataError::InvalidGitHubSession => "invalid_github_session",
+                        DataError::TooManyRequests(_) => "too_many_requests",
                     };
                     *errors.entry(key.to_string()).or_default() += 1;
                 }

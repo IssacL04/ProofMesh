@@ -86,20 +86,21 @@ where
         });
 
         let line = self.enrich_line(&raw, span_rid.as_deref());
-        if let Some(writer) = &self.writer {
-            if let Ok(mut guard) = writer.lock() {
-                guard.write_line(&line);
-            }
+        if let Some(channel) = &self.writer_channel {
+            #[cfg(unix)]
+            let outgoing = line.clone();
+            #[cfg(not(unix))]
+            let outgoing = line;
+            channel.enqueue(outgoing);
         }
         #[cfg(unix)]
         if let Some(channel) = &self.archive_channel {
-            if let Ok(guard) = channel.tx.lock() {
-                if let Some(tx) = guard.as_ref() {
-                    if tx.try_send(line).is_err() {
-                        let count = channel.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                        if count == 1 || count.is_multiple_of(1000) {
-                            eprintln!("pm_archive diagnostic_queue_dropped count={count}");
-                        }
+            let guard = channel.tx.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(tx) = guard.as_ref() {
+                if tx.try_send(line).is_err() {
+                    let count = channel.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+                    if count == 1 || count.is_multiple_of(1000) {
+                        eprintln!("pm_archive diagnostic_queue_dropped count={count}");
                     }
                 }
             }

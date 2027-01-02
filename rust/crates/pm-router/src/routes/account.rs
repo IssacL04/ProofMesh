@@ -115,6 +115,14 @@ pub(super) async fn read_json_body<T: for<'de> Deserialize<'de>>(
     request: Request,
     limit: usize,
 ) -> Result<T, ApiError> {
+    let bytes = read_json_bytes(request, limit).await?;
+    serde_json::from_slice(&bytes).map_err(|_| ApiError::bad_request("invalid_json"))
+}
+
+pub(super) async fn read_json_bytes(
+    request: Request,
+    limit: usize,
+) -> Result<axum::body::Bytes, ApiError> {
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -126,13 +134,12 @@ pub(super) async fn read_json_body<T: for<'de> Deserialize<'de>>(
             "expected application/json",
         ));
     }
-    let bytes = to_bytes(request.into_body(), limit)
+    to_bytes(request.into_body(), limit)
         .await
-        .map_err(|_| ApiError::payload_too_large("payload_too_large"))?;
-    serde_json::from_slice(&bytes).map_err(|_| ApiError::bad_request("invalid_json"))
+        .map_err(|_| ApiError::payload_too_large("payload_too_large"))
 }
 
-async fn authorize_member(
+pub(super) async fn authorize_member(
     state: &AppState,
     headers: &HeaderMap,
     now: f64,
@@ -151,7 +158,7 @@ async fn authorize_member(
     Ok(auth)
 }
 
-async fn authorize_token_owner(
+pub(super) async fn authorize_token_owner(
     state: &AppState,
     headers: &HeaderMap,
     now: f64,
@@ -259,7 +266,7 @@ pub async fn me_tokens(State(state): State<AppState>, request: Request) -> Respo
                 Ok(a) => a,
                 Err(err) => return err.into_response(),
             };
-            if auth.via_pat {
+            if auth.pat_id.is_some() {
                 return ApiError::forbidden("personal access token cannot mint another token")
                     .into_response();
             }
@@ -341,7 +348,7 @@ pub async fn me_agents(State(state): State<AppState>, request: Request) -> Respo
                 .prover_snapshot(&auth, activity, now)
                 .await
             {
-                Ok(snap) => ok_json(&snap),
+                Ok(snap) => no_store_json(StatusCode::OK, &snap),
                 Err(err) => ApiError::from(err).into_response(),
             }
         }

@@ -25,15 +25,28 @@ fn spawn_points_outbox(
     mut stop: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     writers.spawn(stop.clone(), async move {
-        let mut timer = tokio::time::interval(Duration::from_millis(250));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let min_delay = Duration::from_millis(250);
+        let max_delay = Duration::from_secs(2);
+        let mut delay = min_delay;
         loop {
             tokio::select! {
                 _ = stop.changed() => break,
-                _ = timer.tick() => {}
+                _ = tokio::time::sleep(delay) => {}
             }
-            if let Err(error) = points.flush_claims().await {
-                tracing::warn!(%error, "points settlement outbox sweep failed");
+            if *stop.borrow() {
+                break;
+            }
+            match points.flush_claims().await {
+                Ok(processed) if processed > 0 => {
+                    delay = min_delay;
+                }
+                Ok(_) => {
+                    delay = delay.saturating_mul(2).min(max_delay);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "points settlement outbox sweep failed");
+                    delay = max_delay;
+                }
             }
         }
     })
@@ -65,7 +78,11 @@ async fn build_with_github(
             let channel = queue_channel_for_schema(config.pg_schema.as_deref());
             let repositories = PgRepositories::new(pool.clone())
                 .with_notify_channel(channel)
-                .with_lease_reclaim_cooldown(config.lease_reclaim_cooldown_secs);
+                .with_lease_reclaim_cooldown(config.lease_reclaim_cooldown_secs)
+                .with_pmev_inflight_limits(
+                    config.pmev_max_member_large_inflight,
+                    config.pmev_max_global_dag_inflight,
+                );
             let repositories = if config.points_service_url.is_some() {
                 repositories.with_points_startup_mode(config.scoring_mode.as_str())
             } else {
@@ -144,6 +161,19 @@ async fn build_with_github(
                     );
                 }
             }
+            if let Some(primary) = config
+                .external_verifier
+                .as_ref()
+                .and_then(|ext| ext.trusted.as_ref())
+            {
+                for (id, aliases) in &config.verifier_stats_pools {
+                    registry.live = registry.live.with_pmev_pool_stats(
+                        aliases,
+                        format!("{}/pools/{id}", primary.url),
+                        primary.submit_token.clone(),
+                    );
+                }
+            }
             let verifier_pool_client = registry.live.verifier_pool_client();
             let live_import_evidence: Option<Arc<dyn pm_service::workbench::ImportEvidence>> =
                 verifier_pool_client.as_ref().map(|pool| {
@@ -197,12 +227,23 @@ async fn build_with_github(
             let verifier_bridge = match config.external_verifier.clone() {
                 Some(ext_cfg) => {
                     let interval = ext_cfg.reconcile_interval;
-                    let client = pm_service::verifier::HttpExternalVerifier::new(ext_cfg)?;
+                    let client = pm_service::verifier::HttpExternalVerifier::new(ext_cfg)?
+                        .with_router_terminal_token(
+                            config.verifier_router_terminal_token.clone(),
+                        )?;
                     let bridge = Arc::new(
                         pm_service::verifier::ExternalVerifierBridge::new(
                             repositories.clone(),
                             Arc::new(client),
                         )
+                        .with_pmev_admission(config.pmev_admission)
+                        .with_formal_compute(
+                            config.formal_compute.as_ref(),
+                            config
+                                .external_verifier
+                                .as_ref()
+                                .and_then(|ext| ext.trusted.as_ref()),
+                        )?
                         .with_import_metrics(import_metrics.clone()),
                     );
                     let wake = Arc::new(tokio::sync::Notify::new());
@@ -322,12 +363,9 @@ async fn build_with_github(
                     );
                 }
                 if points.configured() {
+                    let writers = BackgroundWriters::open(config.background_lock_file.as_deref())?;
                     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                    let writer = spawn_points_outbox(
-                        &BackgroundWriters::default(),
-                        points.clone(),
-                        shutdown_rx,
-                    );
+                    let writer = spawn_points_outbox(&writers, points.clone(), shutdown_rx);
                     BackgroundTasks::new(shutdown_tx, vec![writer])
                 } else {
                     BackgroundTasks::empty()
@@ -341,6 +379,8 @@ async fn build_with_github(
 
             let mut planner_tools =
                 RepositoryPlannerTools::new(repositories.clone(), &config.backend)
+                    .with_planner_startup(config.planner_can_create_tasks)
+                    .with_admission_policy(config.task_admission)
                     .with_workbench(registry.workbench.clone())
                     .with_leaderboard_context(
                         registry
@@ -447,13 +487,35 @@ async fn build_with_github(
                         }
                     }));
             }
+            // Profiles and tickets require github_members. Keep both routes and
+            // discovery disabled on static-token sites, even with PostgreSQL.
+            let planner_flow = web.as_ref().map(|_| {
+                Arc::new(pm_service::planner_flow::PlannerFlow::new(Arc::new(
+                    repositories.clone(),
+                )))
+            });
             let multi_merge = config.multi_merge.clone().map(|cfg| {
                 pm_service::verifier::MultiMergeService::new(Arc::new(repositories.clone()), cfg)
                     .with_import_metrics(import_metrics)
             });
+            let formal_compute = config.formal_compute.clone().map(|cfg| {
+                Arc::new(pm_service::formal_compute::FormalComputeService::new(
+                    Arc::new(repositories.clone()),
+                    cfg,
+                )) as Arc<dyn pm_service::formal_compute::FormalComputeApi>
+            });
             let projects = Arc::new(projects_svc);
+            let olean = Arc::new(pm_service::olean::OleanService::github(
+                Arc::new(repositories.clone()),
+                config.olean_cache_token.clone(),
+                config.olean_grants_per_hour,
+            )?);
+            let profiles = Arc::new(pm_service::profiles::ProfileService::new(Arc::new(
+                repositories.clone(),
+            )));
             let planner_svc = Arc::new(
                 PlannerWriteService::new(repositories)
+                    .with_admission_policy(config.task_admission)
                     .with_planner_can_create_tasks(config.planner_can_create_tasks)
                     .with_external_verifier_opt(external_verifier_runtime),
             );
@@ -464,7 +526,9 @@ async fn build_with_github(
             ));
 
             WiredServices {
+                profiles: Some(profiles),
                 points: Some(points),
+                olean: Some(olean),
                 projects: Some(projects),
                 web,
                 read,
@@ -472,13 +536,17 @@ async fn build_with_github(
                 metrics: Some(metrics),
                 mcp: Some(mcp),
                 planner: Some(planner),
+                planner_flow,
                 settings: Some(host_settings),
                 multi_merge,
+                formal_compute,
                 background,
             }
         }
         None if config.allow_unwired => WiredServices {
+            profiles: None,
             points: None,
+            olean: None,
             projects: None,
             web: None,
             read: Arc::new(UnwiredReadService),
@@ -486,8 +554,10 @@ async fn build_with_github(
             metrics: None,
             mcp: None,
             planner: None,
+            planner_flow: None,
             settings: None,
             multi_merge: None,
+            formal_compute: None,
             background: BackgroundTasks::empty(),
         },
         None => {
@@ -509,7 +579,9 @@ async fn build_with_github(
             .flatten()
     });
     let state = AppState::new(wired.read)
+        .with_olean(wired.olean)
         .with_projects(wired.projects)
+        .with_profiles(wired.profiles)
         .with_github_web(wired.web)
         .with_traffic(config.traffic)
         .with_account_service(wired.account)
@@ -517,9 +589,11 @@ async fn build_with_github(
         .with_metrics_service(wired.metrics)
         .with_mcp_service(wired.mcp)
         .with_planner_service(wired.planner)
+        .with_planner_flow(wired.planner_flow)
         .with_settings_service(wired.settings)
         .with_points(wired.points)
         .with_verifier_quarantine_token(config.verifier_quarantine_token.clone())
+        .with_formal_compute(wired.formal_compute)
         .with_multi_merge(wired.multi_merge)
         .with_telemetry(router_telemetry)
         .with_routes(config.routes.clone())

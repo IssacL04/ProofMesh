@@ -4,11 +4,13 @@ use super::*;
 impl TaskRepository for PgRepositories {
     async fn task_switcher(&self, _now: f64) -> Result<Vec<(String, String)>, DataError> {
         // Same scope and ordering as the unfiltered catalogue, without node aggregates.
-        Ok(
-            sqlx::query_as("SELECT task_id, module_name FROM tasks ORDER BY task_id")
-                .fetch_all(self.pool.pool())
-                .await?,
-        )
+        Ok(sqlx::query_as(catalogue_sql::SWITCHER)
+            .bind(None::<&str>)
+            .bind(None::<&str>)
+            .bind(false)
+            .bind(false)
+            .fetch_all(self.pool.reader_pool())
+            .await?)
     }
 
     async fn task_summaries(
@@ -45,6 +47,8 @@ impl TaskRepository for PgRepositories {
         let total = sqlx::query_scalar(CATALOG_COUNT)
             .bind(&filter.managed_member)
             .bind(status)
+            .bind(filter.include_archived)
+            .bind(filter.include_internal)
             .fetch_one(&mut *tx)
             .await?;
         let tasks = run_summaries(
@@ -52,6 +56,8 @@ impl TaskRepository for PgRepositories {
             sqlx::query(SUMMARIES)
                 .bind(&filter.managed_member)
                 .bind(status)
+                .bind(filter.include_archived)
+                .bind(filter.include_internal)
                 .bind(now)
                 .bind(limit)
                 .bind(offset),
@@ -60,6 +66,119 @@ impl TaskRepository for PgRepositories {
         let (nodes, failures) = task_details(&mut tx, now, &tasks, TaskDetails::Catalogue).await?;
         tx.commit().await?;
         Ok(((tasks, nodes, failures), total))
+    }
+    async fn task_catalogue_filtered_page(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+        query: &CatalogQuery,
+    ) -> Result<(TaskCatalogueRows, i64, Option<CatalogPillCounts>), DataError> {
+        let needs_replan_only = query.status.as_deref() == Some("NEEDS_REPLAN");
+        let pending_only = query.status.as_deref() == Some("PENDING_PROPOSALS");
+        let task_status = query
+            .status
+            .as_deref()
+            .filter(|s| !matches!(*s, "NEEDS_REPLAN" | "PENDING_PROPOSALS"));
+        let sort_code: i32 = match query.sort {
+            CatalogSort::Recent => 0,
+            CatalogSort::LeasedAsc => 1,
+            CatalogSort::LeasedDesc => 2,
+        };
+        let mut tx = self.pool.begin_read_only().await?;
+        // Status pills span the visible scope, independent of the selected status.
+        let pill_row = sqlx::query(&catalogue_sql::pill_counts_sql(filter))
+            .bind(&filter.managed_member)
+            .bind(now)
+            .fetch_one(&mut *tx)
+            .await?;
+        let pill_counts = CatalogPillCounts {
+            all: pill_row.try_get("total_all")?,
+            active: pill_row.try_get("active_cnt")?,
+            merged: pill_row.try_get("merged_cnt")?,
+            merge_failed: pill_row.try_get("merge_failed_cnt")?,
+            archived: pill_row.try_get("archived_cnt")?,
+            needs_replan: pill_row.try_get("needs_replan_cnt")?,
+            pending_proposals: pill_row.try_get("pending_proposals_cnt")?,
+            attention: pill_row.try_get("attention_cnt")?,
+        };
+        let total = sqlx::query_scalar(CATALOG_FILTER_COUNT)
+            .bind(&filter.managed_member)
+            .bind(task_status)
+            .bind(now)
+            .bind(query.leased)
+            .bind(query.attention)
+            .bind(needs_replan_only)
+            .bind(pending_only)
+            .bind(filter.include_archived)
+            .bind(filter.include_internal)
+            .fetch_one(&mut *tx)
+            .await?;
+        let tasks = run_summaries(
+            &mut tx,
+            sqlx::query(CATALOG_FILTER_SUMMARIES)
+                .bind(&filter.managed_member)
+                .bind(task_status)
+                .bind(now)
+                .bind(query.leased)
+                .bind(query.attention)
+                .bind(needs_replan_only)
+                .bind(pending_only)
+                .bind(filter.include_archived)
+                .bind(filter.include_internal)
+                .bind(i64::from(query.limit))
+                .bind(query.offset())
+                .bind(sort_code),
+        )
+        .await?;
+        let (nodes, failures) = task_details(&mut tx, now, &tasks, TaskDetails::Catalogue).await?;
+        tx.commit().await?;
+        Ok(((tasks, nodes, failures), total, Some(pill_counts)))
+    }
+    async fn task_catalogue_for_search(
+        &self,
+        now: f64,
+        filter: &TaskListFilter,
+    ) -> Result<(TaskCatalogueRows, Option<CatalogPillCounts>), DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let tasks = run_summaries(
+            &mut tx,
+            sqlx::query(SUMMARIES_WITHOUT_ACTIVITY)
+                .bind(&filter.managed_member)
+                .bind(None::<&str>)
+                .bind(filter.include_archived)
+                .bind(filter.include_internal)
+                .bind(now),
+        )
+        .await?;
+        let pill_counts = compute_pill_counts(&tasks);
+        let (nodes, failures) = task_details(&mut tx, now, &tasks, TaskDetails::Catalogue).await?;
+        tx.commit().await?;
+        Ok(((tasks, nodes, failures), Some(pill_counts)))
+    }
+    async fn populate_recent_activity(
+        &self,
+        tasks: &mut [TaskSummaryRecord],
+    ) -> Result<(), DataError> {
+        if tasks.is_empty() {
+            return Ok(());
+        }
+        let ids: Vec<&str> = tasks.iter().map(|t| t.task_id.as_str()).collect();
+        let rows = sqlx::query(RECENT_ACTIVITY_FOR_TASKS)
+            .bind(ids)
+            .fetch_all(self.pool.reader_pool())
+            .await?;
+        let mut by_id = std::collections::HashMap::with_capacity(rows.len());
+        for row in rows {
+            let id: String = row.try_get("task_id")?;
+            let latest: Option<f64> = row.try_get("recent_activity_at")?;
+            by_id.insert(id, latest);
+        }
+        for task in tasks {
+            if let Some(&latest) = by_id.get(&task.task_id) {
+                task.recent_activity_at = latest;
+            }
+        }
+        Ok(())
     }
     async fn task_failure_history(
         &self,
@@ -82,6 +201,20 @@ impl TaskRepository for PgRepositories {
         let value = optional(&mut tx, sqlx::query(TASK).bind(task_id)).await?;
         tx.commit().await?;
         Ok(value)
+    }
+    async fn get_task_summary(&self, task_id: &str) -> Result<Option<TaskRecord>, DataError> {
+        let mut tx = self.pool.begin_read_only().await?;
+        let value = optional(&mut tx, sqlx::query(TASK_SUMMARY).bind(task_id)).await?;
+        tx.commit().await?;
+        Ok(value)
+    }
+    async fn task_exists(&self, task_id: &str) -> Result<bool, DataError> {
+        Ok(
+            sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM tasks WHERE task_id = $1)")
+                .bind(task_id)
+                .fetch_one(self.pool.reader_pool())
+                .await?,
+        )
     }
     async fn list_task_nodes(
         &self,
@@ -175,7 +308,12 @@ impl TaskRepository for PgRepositories {
     ) -> Result<Option<NodeDetailRecord>, DataError> {
         let mut tx = self.pool.begin_read_only().await?;
         let value = optional(&mut tx, sqlx::query(
-            "SELECT task_id, node_id, version, status, planner_guidance, pause_reason, pause_category, imports,
+            "SELECT task_id, node_id, version,
+                CASE WHEN (status='OPEN' OR (status='LEASED' AND
+                    lease_expires_at <= extract(epoch FROM statement_timestamp())::float8))
+                    AND EXISTS (SELECT 1 FROM first_proof_batches b WHERE b.kept_node_id=nodes.node_id)
+                    THEN 'STAGED' ELSE status END AS status,
+                planner_guidance, pause_reason, pause_category, imports,
                 CASE WHEN status <> 'PRUNED' THEN statement ELSE '' END AS statement,
                 CASE WHEN status <> 'PRUNED' THEN depends_on ELSE '[]' END AS depends_on,
                 CASE WHEN status = 'VERIFIED' THEN verified_body END AS verified_body,
@@ -299,12 +437,13 @@ impl TaskRepository for PgRepositories {
         // The selectors never consume proof text, imports, edges or failure history.
         // Preserve the same effective lease status and ordering as the full overview.
         let mut tx = self.pool.begin_read_only().await?;
-        let rows = sqlx::query(
+        let rows = sqlx::query(concat!(
             "SELECT node_id, version, dispatch_paused, claimed_by, lease_epoch, lease_expires_at,
-                    CASE WHEN status = 'LEASED' AND lease_expires_at <= $2 THEN 'OPEN'
-                         ELSE status END AS status
+                    ",
+            crate::repo::rows::visible_node_status!("nodes", "lease_expires_at <= $2"),
+            " AS status
              FROM nodes WHERE task_id = $1 AND status != 'PRUNED' ORDER BY seq",
-        )
+        ))
         .bind(task_id)
         .bind(now)
         .fetch_all(&mut *tx)
@@ -324,17 +463,6 @@ impl TaskRepository for PgRepositories {
                 })
             })
             .collect()
-    }
-
-    async fn task_exists(&self, task_id: &str) -> Result<bool, DataError> {
-        let mut tx = self.pool.begin_read_only().await?;
-        let exists = sqlx::query("SELECT 1 FROM tasks WHERE task_id=$1")
-            .bind(task_id)
-            .fetch_optional(&mut *tx)
-            .await?
-            .is_some();
-        tx.commit().await?;
-        Ok(exists)
     }
 
     async fn task_credit_rows(&self, task_id: &str) -> Result<Vec<TaskCreditRow>, DataError> {
