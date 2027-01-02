@@ -297,3 +297,51 @@ async fn resource_streak_is_generation_local_and_recovery_never_promotes() {
         admin.close().await;
     }
 }
+
+#[tokio::test]
+async fn private_helper_preserves_scope_reason_during_recovery() {
+    for recovery in [false, true] {
+        let Some((admin, pool, schema)) = merge_fixture().await else {
+            return;
+        };
+        sqlx::query("UPDATE tasks SET single_file_recovery=$1 WHERE task_id='L-test'")
+            .bind(recovery)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE nodes SET verified_helpers='private theorem aux : True := by trivial' WHERE node_id='root'").execute(pool.pool()).await.unwrap();
+        let bridge = ExternalVerifierBridge::new(
+            PgRepositories::new(pool.clone()),
+            Arc::new(Verifier::default()),
+        );
+        bridge.reconcile_merge(&mut String::new()).await.unwrap();
+        let (status, mode, error): (String, String, Option<String>) = sqlx::query_as(
+            "SELECT status, merge_mode, merge_error FROM tasks WHERE task_id='L-test'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        if recovery {
+            assert_eq!(
+                (status.as_str(), mode.as_str()),
+                ("MERGE_FAILED", "single_file")
+            );
+            let reason = error.unwrap();
+            assert!(
+                reason.contains("private") && !reason.contains("2 MiB"),
+                "{reason}"
+            );
+        } else {
+            assert_eq!(
+                (status.as_str(), mode.as_str(), error),
+                ("ACTIVE", "multi_file", None)
+            );
+        }
+        pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(admin.pool())
+            .await
+            .unwrap();
+        admin.close().await;
+    }
+}

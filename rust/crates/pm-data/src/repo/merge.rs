@@ -158,12 +158,13 @@ pub trait MergeTaskRepository: Send + Sync {
         task: &MergeTask,
         result: Result<(&str, &str), &str>,
     ) -> Result<bool, DataError>;
-    /// Automatically promote an oversized task from `single_file` to `multi_file`
-    /// unless it requires single-file recovery, in which case fail the merge.
+    /// Promote on size or a single-file scope error. Keep the reason for recovery
+    /// generations that cannot change merge mode.
     async fn promote_task_to_multi_file(
         &self,
         _task_id: &str,
         _merge_version: i32,
+        _scope_error: Option<&str>,
     ) -> Result<bool, DataError> {
         Ok(false)
     }
@@ -224,8 +225,10 @@ impl MergeTaskRepository for PgRepositories {
         &self,
         task_id: &str,
         merge_version: i32,
+        scope_error: Option<&str>,
     ) -> Result<bool, DataError> {
-        PgRepositories::promote_task_to_multi_file(self, task_id, merge_version).await
+        self.promote_after_assembly(task_id, merge_version, scope_error)
+            .await
     }
 
     async fn prepare_merge_retry(

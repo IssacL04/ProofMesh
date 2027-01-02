@@ -30,10 +30,6 @@ fn collect_effective_and_allowed_imports(
     Ok((effective_imports, allowed_imports))
 }
 
-fn is_reserved_multi_file_import(name: &str) -> bool {
-    name == "ProofMeshTask" || name.starts_with("ProofMeshTask.")
-}
-
 /// Returns `true` when `assemble_task` failed either because the assembled
 /// single-file source exceeded 2 MiB (`MERGED_PROOF_TOO_LARGE`) or because a
 /// fragment hit a single-file-only scope guard (such as `private` declarations)
@@ -50,17 +46,13 @@ pub(crate) fn compatible_for_promotion(task: &MergeTask, require_scope_error: bo
     let Ok(order) = ordered_nodes(task) else {
         return false;
     };
-    let Ok((effective_imports, _)) = collect_effective_and_allowed_imports(task, &order) else {
+    let Ok((effective_imports, allowed_imports)) =
+        collect_effective_and_allowed_imports(task, &order)
+    else {
         return false;
     };
-    if task
-        .imports
-        .iter()
-        .chain(task.allowed_imports.iter())
-        .any(|m| is_reserved_multi_file_import(m))
-        || effective_imports
-            .iter()
-            .any(|m| is_reserved_multi_file_import(m))
+    if multi_file::check_no_reserved_package_import(&allowed_imports).is_err()
+        || multi_file::check_no_reserved_package_import(&effective_imports).is_err()
     {
         return false;
     }

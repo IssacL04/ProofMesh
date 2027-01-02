@@ -108,7 +108,7 @@ impl MergeTaskRepository for MemMergeRepo {
             *n
         };
         if promote_after.is_some_and(|limit| count >= limit) {
-            self.promote_task_to_multi_file(&task.task_id, task.merge_version)
+            self.promote_task_to_multi_file(&task.task_id, task.merge_version, None)
                 .await?;
         } else if let Some(row) = self.retries.lock().unwrap().get_mut(&task.task_id) {
             row.attempt = attempt + 1;
@@ -126,6 +126,7 @@ impl MergeTaskRepository for MemMergeRepo {
         &self,
         task_id: &str,
         merge_version: i32,
+        _scope_error: Option<&str>,
     ) -> Result<bool, DataError> {
         self.promoted
             .lock()

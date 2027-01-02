@@ -5,7 +5,7 @@ use self::closure::{closure_client, poll_closure, setting, ClosureStatus};
 use self::fallback::{is_kernel_memory_rejection, MULTI_FILE_RESOURCE_FALLBACK_ATTEMPTS};
 use super::*;
 use crate::verifier::assembly::{
-    assemble_closure, assemble_task, can_promote_single_file_assembly_error,
+    assemble_closure, assemble_task, can_promote_single_file_assembly_error, MERGED_PROOF_TOO_LARGE,
 };
 use pm_data::MergeTaskRepository;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -122,9 +122,16 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
         let module = match assemble_task(&task) {
             Ok(module) => module,
             Err(error) if can_promote_single_file_assembly_error(&task, &error) => {
+                let reason = (error.to_string() != MERGED_PROOF_TOO_LARGE).then(|| format!(
+                    "Single-file recovery: {error}. Rewrite the fragment without file-local declarations and retry."
+                ));
                 let promoted = self
                     .repo
-                    .promote_task_to_multi_file(&task.task_id, task.merge_version)
+                    .promote_task_to_multi_file(
+                        &task.task_id,
+                        task.merge_version,
+                        reason.as_deref(),
+                    )
                     .await
                     .map_err(DataError::into_domain)?;
                 tracing::info!(
@@ -268,7 +275,7 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     Err(error) if is_same_host_plan_size_rejection(&error) => {
                         let promoted = self
                             .repo
-                            .promote_task_to_multi_file(&task.task_id, task.merge_version)
+                            .promote_task_to_multi_file(&task.task_id, task.merge_version, None)
                             .await
                             .map_err(DataError::into_domain)?;
                         tracing::info!(

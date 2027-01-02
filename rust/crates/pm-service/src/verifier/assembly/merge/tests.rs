@@ -341,6 +341,10 @@ fn can_promote_single_file_assembly_error_checks_full_multi_file_compatibility()
     let err = assemble_task(&task).unwrap_err();
     assert!(can_promote_single_file_assembly_error(&task, &err));
 
+    task.allowed_imports.push("pROOFmESHtASK.Hidden".into());
+    assert!(!can_promote_single_file_assembly_error(&task, &err));
+    task.allowed_imports.pop();
+
     // Unscoped `set_option` is accepted inside a single-file node section,
     // but rejected by `check_multi_file_fragment`; must not promote.
     let mut child = task.nodes[0].clone();
