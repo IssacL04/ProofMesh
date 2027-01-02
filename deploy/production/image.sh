@@ -72,8 +72,9 @@ plan_image() {
   # Only reuse an existing immutable tag (including the last release's tag)
   # when the reviewed participant image inputs still match the commit that built it.
   if ! git merge-base --is-ancestor "$revision" HEAD ||
-     ! git diff --quiet "$revision" HEAD -- deploy/verifier/{Dockerfile,participant-entrypoint.sh,release-tag} \
-         tests/cross_repo/workbenches-v1.json ||
+     ! git diff --quiet "$revision" HEAD -- deploy/verifier/{Dockerfile,participant-entrypoint.sh,release-tag} ||
+     [[ "$(git show "$revision:tests/cross_repo/workbenches-v1.json" | jq -ceS '.verifier')" != \
+        "$(jq -ceS '.verifier' tests/cross_repo/workbenches-v1.json)" ]] ||
      [[ "$(git show "$revision:deploy/production/release.json" | jq -ceS '[.verifier,.goldbach_baseline]')" != \
         "$(jq -ceS '[.verifier,.goldbach_baseline]' deploy/production/release.json)" ]]; then
     echo "Existing $image came from different inputs ($revision). Review a new release tag." >&2
