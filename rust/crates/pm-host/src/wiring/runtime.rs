@@ -25,15 +25,28 @@ fn spawn_points_outbox(
     mut stop: watch::Receiver<bool>,
 ) -> tokio::task::JoinHandle<()> {
     writers.spawn(stop.clone(), async move {
-        let mut timer = tokio::time::interval(Duration::from_millis(250));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let min_delay = Duration::from_millis(250);
+        let max_delay = Duration::from_secs(2);
+        let mut delay = min_delay;
         loop {
             tokio::select! {
                 _ = stop.changed() => break,
-                _ = timer.tick() => {}
+                _ = tokio::time::sleep(delay) => {}
             }
-            if let Err(error) = points.flush_claims().await {
-                tracing::warn!(%error, "points settlement outbox sweep failed");
+            if *stop.borrow() {
+                break;
+            }
+            match points.flush_claims().await {
+                Ok(processed) if processed > 0 => {
+                    delay = min_delay;
+                }
+                Ok(_) => {
+                    delay = delay.saturating_mul(2).min(max_delay);
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "points settlement outbox sweep failed");
+                    delay = max_delay;
+                }
             }
         }
     })
@@ -350,12 +363,9 @@ async fn build_with_github(
                     );
                 }
                 if points.configured() {
+                    let writers = BackgroundWriters::open(config.background_lock_file.as_deref())?;
                     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-                    let writer = spawn_points_outbox(
-                        &BackgroundWriters::default(),
-                        points.clone(),
-                        shutdown_rx,
-                    );
+                    let writer = spawn_points_outbox(&writers, points.clone(), shutdown_rx);
                     BackgroundTasks::new(shutdown_tx, vec![writer])
                 } else {
                     BackgroundTasks::empty()

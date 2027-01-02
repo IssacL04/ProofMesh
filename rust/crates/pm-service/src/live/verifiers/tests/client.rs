@@ -269,6 +269,12 @@ async fn concurrent_pool_reads_share_a_sample_and_outage_drops_import_evidence()
     assert!(a.is_none() && b.is_none());
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     assert!(!has_imports());
+    // Outage stays negative-cached during the failure backoff window instead of
+    // hammering an unreachable upstream on every caller.
+    assert!(client.fetch().await.is_none());
+    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    // Invalidate the failed generation without waiting for the wall-clock backoff.
+    *client.cache.lock().await = Default::default();
     assert_eq!(client.fetch().await.unwrap().online_workers, 1);
     assert_eq!(calls.load(Ordering::SeqCst), 3);
     assert!(has_imports());

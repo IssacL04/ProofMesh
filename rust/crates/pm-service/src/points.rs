@@ -3,10 +3,12 @@ use pm_domain::DomainError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const SCORING_MODE_KEY: &str = "scoring_mode";
+const SCORING_MODE_CACHE_TTL: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -109,7 +111,7 @@ impl ScoringMode {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Clone, Debug, Serialize)]
 pub struct ScoringSetting {
     pub value: ScoringMode,
     pub startup: ScoringMode,
@@ -122,6 +124,7 @@ pub struct PointsRuntime {
     startup: ScoringMode,
     client: Option<PointsServiceClient>,
     pmev_token: Option<String>,
+    mode_cache: Mutex<Option<(Instant, ScoringMode)>>,
 }
 
 impl std::fmt::Debug for PointsRuntime {
@@ -144,6 +147,7 @@ impl PointsRuntime {
             startup,
             client,
             pmev_token: None,
+            mode_cache: Mutex::new(None),
         }
     }
 
@@ -187,12 +191,15 @@ impl PointsRuntime {
         } else {
             requested
         };
-        Ok(ScoringSetting {
+        let setting = ScoringSetting {
             value: effective,
             startup: self.startup,
             overridden: value.is_some(),
             version,
-        })
+        };
+        *self.mode_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), setting.value));
+        Ok(setting)
     }
 
     pub async fn set(
@@ -217,15 +224,26 @@ impl PointsRuntime {
             .save_runtime_setting_cas(SCORING_MODE_KEY, expected, &json)
             .await
             .map_err(DataError::into_domain)?;
-        Ok(ScoringSetting {
+        let setting = ScoringSetting {
             value: value.unwrap_or(self.startup),
             startup: self.startup,
             overridden: value.is_some(),
             version: record.version,
-        })
+        };
+        *self.mode_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), setting.value));
+        Ok(setting)
     }
 
     pub async fn mode(&self) -> ScoringMode {
+        {
+            let guard = self.mode_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, mode)) = *guard {
+                if cached_at.elapsed() < SCORING_MODE_CACHE_TTL {
+                    return mode;
+                }
+            }
+        }
         self.setting()
             .await
             .map_or(ScoringMode::Legacy, |record| record.value)
@@ -284,10 +302,11 @@ impl PointsRuntime {
         }))
     }
 
-    pub async fn flush_claims(&self) -> Result<(), DataError> {
+    pub async fn flush_claims(&self) -> Result<usize, DataError> {
         let Some(client) = self.client().filter(|client| client.available()) else {
-            return Ok(());
+            return Ok(0);
         };
+        let mut processed = 0usize;
         for _ in 0..16 {
             let Some(event) = self.repo.next_points_claim().await? else {
                 break;
@@ -298,9 +317,10 @@ impl PointsRuntime {
                     self.repo
                         .park_rejected_points_claim(event.event_id, event.attempts)
                         .await?;
+                    processed += 1;
                     continue;
                 }
-                Err(SendFailure::Retry) => break,
+                Err(SendFailure::Retry | SendFailure::ClaimRetry) => break,
             };
             if result.get("idempotency_key") == event.payload.get("idempotency_key")
                 && result.get("granted").is_some_and(Value::is_boolean)
@@ -308,9 +328,16 @@ impl PointsRuntime {
                 self.repo
                     .complete_points_claim(event.event_id, &result)
                     .await?;
+                processed += 1;
+            } else {
+                tracing::warn!(
+                    event_id = event.event_id,
+                    "points service returned unexpected claim response; backing off outbox flush"
+                );
+                break;
             }
         }
-        Ok(())
+        Ok(processed)
     }
 
     pub async fn quotes(&self, payload: &Value) -> Option<Value> {
@@ -346,6 +373,9 @@ impl PointsRuntime {
 }
 
 const INCENTIVE_POLICY_CACHE_TTL: Duration = Duration::from_secs(15);
+const LEADERBOARD_CACHE_TTL: Duration = Duration::from_secs(5);
+const QUOTA_CACHE_TTL: Duration = Duration::from_secs(15);
+const MAX_QUOTA_CACHE_ENTRIES: usize = 1024;
 
 pub struct PointsServiceClient {
     http: reqwest::Client,
@@ -353,10 +383,16 @@ pub struct PointsServiceClient {
     token: String,
     retry_after: Mutex<Option<Instant>>,
     policy_cache: Mutex<Option<(Instant, Value)>>,
+    leaderboard_cache: Mutex<Option<(Instant, Value)>>,
+    leaderboard_refresh: tokio::sync::Mutex<()>,
+    quota_cache: Mutex<HashMap<String, (Instant, Value)>>,
 }
 
 enum SendFailure {
     Unprocessable,
+    /// Per-claim business retry (e.g. pool shortfall / clock skew) where the
+    /// Points service itself is healthy and the global circuit breaker must not open.
+    ClaimRetry,
     Retry,
 }
 
@@ -387,22 +423,28 @@ impl PointsServiceClient {
             token,
             retry_after: Mutex::new(None),
             policy_cache: Mutex::new(None),
+            leaderboard_cache: Mutex::new(None),
+            leaderboard_refresh: tokio::sync::Mutex::new(()),
+            quota_cache: Mutex::new(HashMap::new()),
         })
     }
 
     fn available(&self) -> bool {
-        self.retry_after
-            .lock()
-            .is_ok_and(|next| next.is_none_or(|next| Instant::now() >= next))
+        let guard = self.retry_after.lock().unwrap_or_else(|e| e.into_inner());
+        guard.is_none_or(|next| Instant::now() >= next)
     }
 
     async fn send(&self, request: reqwest::RequestBuilder) -> Option<Value> {
-        self.try_send(request).await.ok()
+        self.try_send(request, false).await.ok()
     }
 
-    async fn try_send(&self, request: reqwest::RequestBuilder) -> Result<Value, SendFailure> {
+    async fn try_send(
+        &self,
+        request: reqwest::RequestBuilder,
+        allow_claim_retry_503: bool,
+    ) -> Result<Value, SendFailure> {
         {
-            let mut breaker = self.retry_after.lock().map_err(|_| SendFailure::Retry)?;
+            let mut breaker = self.retry_after.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(next) = *breaker {
                 if Instant::now() < next {
                     return Err(SendFailure::Retry);
@@ -410,36 +452,47 @@ impl PointsServiceClient {
                 *breaker = Some(Instant::now() + Duration::from_secs(2));
             }
         }
-        let result = async {
-            request
-                .bearer_auth(&self.token)
-                .send()
-                .await?
-                .error_for_status()?
-                .json::<Value>()
-                .await
-        }
-        .await;
-        match result {
-            Ok(value) => {
-                *self.retry_after.lock().map_err(|_| SendFailure::Retry)? = None;
-                Ok(value)
-            }
+        let resp = match request.bearer_auth(&self.token).send().await {
+            Ok(resp) => resp,
             Err(error) => {
-                // Points rejects invalid claim payloads with 422. Conflicts,
-                // transport failures and service outages do not prove a bad claim.
-                if error.status() == Some(reqwest::StatusCode::UNPROCESSABLE_ENTITY) {
-                    return Err(SendFailure::Unprocessable);
-                }
-                if error.is_timeout()
-                    || error.is_connect()
-                    || error.status().is_some_and(|s| s.is_server_error())
-                {
-                    *self.retry_after.lock().map_err(|_| SendFailure::Retry)? =
+                if error.is_timeout() || error.is_connect() {
+                    *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) =
                         Some(Instant::now() + Duration::from_secs(2));
                 }
-                Err(SendFailure::Retry)
+                return Err(SendFailure::Retry);
             }
+        };
+        let status = resp.status();
+        if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            return Err(SendFailure::Unprocessable);
+        }
+        if allow_claim_retry_503 && status == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+            // FastAPI PoolShortfall / RetryableClockSkew return structured JSON
+            // {"detail": ...}. The service is healthy; do not trip the global breaker.
+            let body = resp.bytes().await.unwrap_or_default();
+            if let Ok(json) = serde_json::from_slice::<Value>(&body) {
+                if json.get("detail").is_some() {
+                    *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                    return Err(SendFailure::ClaimRetry);
+                }
+            }
+            *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) =
+                Some(Instant::now() + Duration::from_secs(2));
+            return Err(SendFailure::Retry);
+        }
+        if !status.is_success() {
+            if status.is_server_error() {
+                *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) =
+                    Some(Instant::now() + Duration::from_secs(2));
+            }
+            return Err(SendFailure::Retry);
+        }
+        match resp.json::<Value>().await {
+            Ok(value) => {
+                *self.retry_after.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                Ok(value)
+            }
+            Err(_) => Err(SendFailure::Retry),
         }
     }
 
@@ -465,20 +518,54 @@ impl PointsServiceClient {
                         .map_err(|_| SendFailure::Retry)?,
                 )
                 .json(payload),
+            true,
         )
         .await
     }
 
     pub async fn leaderboard(&self) -> Option<Value> {
-        self.send(self.http.get(self.base_url.join("v1/leaderboard").ok()?))
-            .await
+        {
+            let guard = self
+                .leaderboard_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, ref board)) = *guard {
+                if cached_at.elapsed() < LEADERBOARD_CACHE_TTL {
+                    return Some(board.clone());
+                }
+            }
+        }
+        if !self.available() {
+            return None;
+        }
+        let _refresh_guard = self.leaderboard_refresh.lock().await;
+        {
+            let guard = self
+                .leaderboard_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, ref board)) = *guard {
+                if cached_at.elapsed() < LEADERBOARD_CACHE_TTL {
+                    return Some(board.clone());
+                }
+            }
+        }
+        let board = self
+            .send(self.http.get(self.base_url.join("v1/leaderboard").ok()?))
+            .await?;
+        *self
+            .leaderboard_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some((Instant::now(), board.clone()));
+        Some(board)
     }
 
     pub async fn incentive_policy(&self) -> Option<Value> {
         if !self.available() {
             return None;
         }
-        if let Ok(guard) = self.policy_cache.lock() {
+        {
+            let guard = self.policy_cache.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((cached_at, ref policy)) = *guard {
                 if cached_at.elapsed() < INCENTIVE_POLICY_CACHE_TTL {
                     return Some(policy.clone());
@@ -507,19 +594,44 @@ impl PointsServiceClient {
             "lock_window_hours": policy["lock_window_hours"].as_u64()?,
             "highlights": highlights,
         });
-        if let Ok(mut guard) = self.policy_cache.lock() {
-            *guard = Some((Instant::now(), sanitized.clone()));
-        }
+        *self.policy_cache.lock().unwrap_or_else(|e| e.into_inner()) =
+            Some((Instant::now(), sanitized.clone()));
         Some(sanitized)
     }
 
     pub async fn quota(&self, member: &str) -> Option<Value> {
+        {
+            let guard = self.quota_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some((cached_at, snapshot)) = guard.get(member) {
+                if cached_at.elapsed() < QUOTA_CACHE_TTL {
+                    return Some(snapshot.clone());
+                }
+            }
+        }
+        if !self.available() {
+            return None;
+        }
         let mut url = self.base_url.join("v1/members/").ok()?;
         url.path_segments_mut()
             .ok()?
             .pop_if_empty()
             .extend([member, "quota-snapshot"]);
-        self.send(self.http.get(url)).await
+        let snapshot = self.send(self.http.get(url)).await?;
+        let mut guard = self.quota_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_QUOTA_CACHE_ENTRIES && !guard.contains_key(member) {
+            guard.retain(|_, (ts, _)| ts.elapsed() < QUOTA_CACHE_TTL);
+            if guard.len() >= MAX_QUOTA_CACHE_ENTRIES {
+                if let Some(oldest) = guard
+                    .iter()
+                    .min_by_key(|(_, (ts, _))| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.remove(&oldest);
+                }
+            }
+        }
+        guard.insert(member.to_string(), (Instant::now(), snapshot.clone()));
+        Some(snapshot)
     }
 }
 
@@ -764,6 +876,92 @@ mod tests {
         assert_eq!(first, second);
         assert_eq!(first["headline"], "S1");
         assert!(first["highlights"][0].get("internal").is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn points_client_caches_leaderboard_and_quota_and_isolates_claim_shortfall_503() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client =
+            PointsServiceClient::new(&format!("http://{addr}"), "test-token".into()).unwrap();
+        let server = tokio::spawn(async move {
+            for expected_prefix in [
+                "GET /v1/leaderboard ",
+                "GET /v1/members/alice/quota-snapshot ",
+                "POST /v1/claims ",
+                "GET /v1/members/bob/quota-snapshot ",
+            ] {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                while !request.ends_with(b"\r\n\r\n") {
+                    request.push(stream.read_u8().await.unwrap());
+                }
+                let headers = String::from_utf8(request).unwrap();
+                assert!(
+                    headers.starts_with(expected_prefix),
+                    "expected {expected_prefix}, got {headers}"
+                );
+                let content_len = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (k, v) = line.split_once(':')?;
+                        k.eq_ignore_ascii_case("content-length")
+                            .then(|| v.trim().parse::<usize>().ok())?
+                    })
+                    .unwrap_or(0);
+                if content_len > 0 {
+                    let mut body = vec![0u8; content_len];
+                    stream.read_exact(&mut body).await.unwrap();
+                }
+                let (status, body) = match expected_prefix {
+                    "GET /v1/leaderboard " => (
+                        "200 OK",
+                        r#"{"scoring_source":"proofmesh-points","members":[]}"#,
+                    ),
+                    "GET /v1/members/alice/quota-snapshot " => {
+                        ("200 OK", r#"{"user_id":"alice","extra_leases":2}"#)
+                    }
+                    "POST /v1/claims " => (
+                        "503 Service Unavailable",
+                        r#"{"detail":"solve_pool shortfall"}"#,
+                    ),
+                    _ => ("200 OK", r#"{"user_id":"bob","extra_leases":1}"#),
+                };
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(resp.as_bytes()).await.unwrap();
+            }
+            assert!(
+                tokio::time::timeout(Duration::from_millis(80), listener.accept())
+                    .await
+                    .is_err()
+            );
+        });
+
+        let lb1 = client.leaderboard().await.expect("first leaderboard");
+        let lb2 = client.leaderboard().await.expect("cached leaderboard");
+        assert_eq!(lb1, lb2);
+
+        let q1 = client.quota("alice").await.expect("first quota");
+        let q2 = client.quota("alice").await.expect("cached quota");
+        assert_eq!(q1, q2);
+
+        // Structured JSON 503 shortfall must NOT trip the global circuit breaker.
+        let claim_res = client
+            .try_claim(&serde_json::json!({"idempotency_key": "k1"}))
+            .await;
+        assert!(matches!(claim_res, Err(SendFailure::ClaimRetry)));
+        assert!(client.available());
+
+        // Subsequent RPC for another user still succeeds immediately.
+        let bob = client
+            .quota("bob")
+            .await
+            .expect("bob quota after shortfall");
+        assert_eq!(bob["extra_leases"], 1);
         server.await.unwrap();
     }
 }
