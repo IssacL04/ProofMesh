@@ -259,6 +259,11 @@ pub(super) const CATALOG_FILTER_SUMMARIES: &str = concat!(
     ORDER BY
         CASE WHEN $12 = 1 THEN coalesce(ll.cnt, 0) END ASC,
         CASE WHEN $12 = 2 THEN coalesce(ll.cnt, 0) END DESC,
+        CASE WHEN $12 = 4 THEN t.task_id END DESC,
+        CASE WHEN $12 = 5 THEN t.priority END ASC,
+        CASE WHEN $12 = 6 THEN t.priority END DESC,
+        CASE WHEN $12 = 7 THEN t.status END ASC,
+        CASE WHEN $12 = 8 THEN t.status END DESC,
         t.task_id ASC
     LIMIT $10 OFFSET $11
 ), active AS MATERIALIZED (
@@ -324,6 +329,11 @@ LEFT JOIN LATERAL (
 ORDER BY
     CASE WHEN $12 = 1 THEN listed.leased_nodes END ASC,
     CASE WHEN $12 = 2 THEN listed.leased_nodes END DESC,
+    CASE WHEN $12 = 4 THEN listed.task_id END DESC,
+    CASE WHEN $12 = 5 THEN listed.priority END ASC,
+    CASE WHEN $12 = 6 THEN listed.priority END DESC,
+    CASE WHEN $12 = 7 THEN listed.status END ASC,
+    CASE WHEN $12 = 8 THEN listed.status END DESC,
     listed.task_id ASC"
 );
 

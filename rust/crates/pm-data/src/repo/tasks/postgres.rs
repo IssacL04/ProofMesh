@@ -83,6 +83,12 @@ impl TaskRepository for PgRepositories {
             CatalogSort::Recent => 0,
             CatalogSort::LeasedAsc => 1,
             CatalogSort::LeasedDesc => 2,
+            CatalogSort::TaskIdAsc => 3,
+            CatalogSort::TaskIdDesc => 4,
+            CatalogSort::PriorityAsc => 5,
+            CatalogSort::PriorityDesc => 6,
+            CatalogSort::StatusAsc => 7,
+            CatalogSort::StatusDesc => 8,
         };
         let mut tx = self.pool.begin_read_only().await?;
         // Status pills span the visible scope, independent of the selected status.

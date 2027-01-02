@@ -132,9 +132,14 @@ pub trait TaskRepository: Send + Sync {
             }
         });
         match query.sort {
-            CatalogSort::Recent => (),
+            CatalogSort::Recent | CatalogSort::TaskIdAsc => (),
+            CatalogSort::TaskIdDesc => tasks.reverse(),
             CatalogSort::LeasedAsc => tasks.sort_by_key(|t| t.leased_nodes),
             CatalogSort::LeasedDesc => tasks.sort_by_key(|t| std::cmp::Reverse(t.leased_nodes)),
+            CatalogSort::PriorityAsc => tasks.sort_by_key(|t| t.priority),
+            CatalogSort::PriorityDesc => tasks.sort_by_key(|t| std::cmp::Reverse(t.priority)),
+            CatalogSort::StatusAsc => tasks.sort_by(|a, b| a.status.cmp(&b.status)),
+            CatalogSort::StatusDesc => tasks.sort_by(|a, b| b.status.cmp(&a.status)),
         }
         let total = tasks.len() as i64;
         let offset = query.offset() as usize;

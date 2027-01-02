@@ -165,6 +165,10 @@ pub fn build_router(state: AppState) -> Router {
                 RouteGroup::ClusterLive.path(),
                 read_route!(routes::live::cluster_live),
             )
+            .route(
+                "/api/cluster/tasks",
+                read_route!(routes::live::cluster_tasks),
+            )
             .route("/api/leaderboard", read_route!(routes::live::leaderboard))
             .route("/api/verifiers", read_route!(routes::live::verifiers_pool))
             .route("/api/dispatch/queue", read_route!(routes::dispatch::queue));

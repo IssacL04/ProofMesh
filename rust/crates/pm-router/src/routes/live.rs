@@ -383,6 +383,73 @@ pub async fn verifiers_pool(State(state): State<AppState>, request: Request) -> 
     }
 }
 
+/// `GET /api/cluster/tasks` — paginated, privacy-aware task catalog for Monitor.
+pub async fn cluster_tasks(State(state): State<AppState>, request: Request) -> Response {
+    let now = now_seconds();
+    let credential = credentials(request.headers());
+    let mut auth = match state
+        .service()
+        .authorize(credential, ReadRoute::PublicLive, now)
+        .await
+    {
+        Ok(auth) => auth,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    let pairs = match parse_pairs(request.uri()) {
+        Ok(pairs) => pairs,
+        Err(error) => return error.into_response(),
+    };
+    let (query, public_query) = match pm_domain::CatalogQuery::parse_cluster_tasks(&pairs) {
+        Ok(parsed) => parsed,
+        Err(error) => return ApiError::from(error).into_response(),
+    };
+    if !public_query && !auth.authenticated() {
+        auth = match state
+            .service()
+            .authorize(credentials(request.headers()), ReadRoute::PrivateLive, now)
+            .await
+        {
+            Ok(auth) => auth,
+            Err(error) => return ApiError::from(error).into_response(),
+        };
+    }
+    let public = !auth.authenticated() || auth.verifier_only();
+    let principal = Principal::for_request(
+        &auth,
+        request.extensions(),
+        request.headers(),
+        state.trust_proxy_hops,
+    );
+    if let Some(response) =
+        state
+            .traffic
+            .preflight(request.method(), principal.clone(), Query::TASKS)
+    {
+        return response;
+    }
+    let method = request.method().clone();
+    let headers = request.headers().clone();
+    match state
+        .service()
+        .cluster_tasks(&auth, now, query, public)
+        .await
+    {
+        Ok(payload) => {
+            let mut response = super::validated_json_response(&payload, &headers);
+            if !auth.authenticated() {
+                response.headers_mut().insert(
+                    header::CACHE_CONTROL,
+                    HeaderValue::from_static("public, max-age=3, stale-while-revalidate=10"),
+                );
+            }
+            state
+                .traffic
+                .apply(&method, principal, Query::TASKS, response)
+        }
+        Err(error) => ApiError::from(error).into_response(),
+    }
+}
+
 fn snapshot_response(snapshot: &LiveResponse, headers: &axum::http::HeaderMap) -> Response {
     conditional_body(&snapshot.etag, headers, || match snapshot.json_bytes() {
         Ok(bytes) => json_bytes(bytes),

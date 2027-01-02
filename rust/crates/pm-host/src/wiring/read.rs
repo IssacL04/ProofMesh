@@ -160,6 +160,20 @@ where
         self.registry.workbench.task_catalog(auth, now, query).await
     }
 
+    async fn cluster_tasks(
+        &self,
+        auth: &AuthContext,
+        now: f64,
+        query: pm_domain::CatalogQuery,
+        public: bool,
+    ) -> Result<Value, DomainError> {
+        let public_dashboard = self.registry.live.runtime()?.public_dashboard;
+        self.registry
+            .workbench
+            .public_task_catalog(auth, now, query, public, public_dashboard)
+            .await
+    }
+
     async fn list_tasks(
         &self,
         auth: &AuthContext,
