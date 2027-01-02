@@ -23,13 +23,13 @@ use deliveries::{deliver, review_and_link};
 use project_setup::{knowledge_entries, pause_and_upgrade, projects};
 
 // Pinned bench.json snapshots, so CI needs neither sibling checkout.
-// ProofMesh-Bench-725 @ 86e38ff78014d2fa58d3cff36f1db1d92acf30df
+// ProofMesh-Bench-LAMPAS @ 86e38ff78014d2fa58d3cff36f1db1d92acf30df
 const PROBE: &str = include_str!("../fixtures/bench-725.json");
 // ProofMesh-Bench-Lean4 @ 03231ed828957f711d64b8578b6a936b7ca99ab5
 const LEAN: &str = include_str!("../fixtures/bench-lean4.json");
 const BINDING: &str = "/alpha/benches/parity-725";
 const REPORTS: &str = "/alpha/work/probe/deliveries";
-// Deterministic excerpt from the pinned 725 probe. Reproduce with
+// Deterministic excerpt from the pinned LAMPAS probe. Reproduce with
 // docs/PROJECT_WORKBENCHES.md. This hash includes the final LF.
 const REPORT: &str = include_str!("../fixtures/bench-725-report.json");
 const CONTENT_SHA256: &str = "9c846cfe9838ba1c04a3791244a5c127b7b07f12963d24c2bb188cb9bca7ad31";

@@ -1,6 +1,6 @@
 # 项目与研究台试点（#886）
 
-在同一合成项目内，成员提交 725 报告，另一名成员人工接受，规划者引用该版本创建 Lean 工作。**人工接受只允许引用。** 工作和交付的 `verification_status` 均为 `unverified`，`evidence_level` 保留作者声明。本节演示关闭自动派发时的行为。配置[独立 Verifier](VERIFIER_DELIVERY.md) 后，可按清单请求外部验证。验证不会触发官方提交。
+在同一合成项目内，成员提交 LAMPAS 报告，另一名成员人工接受，规划者引用该版本创建 Lean 工作。**人工接受只允许引用。** 工作和交付的 `verification_status` 均为 `unverified`，`evidence_level` 保留作者声明。本节演示关闭自动派发时的行为。配置[独立 Verifier](VERIFIER_DELIVERY.md) 后，可按清单请求外部验证。验证不会触发官方提交。
 
 本试点使用[固定版离线契约](https://github.com/ProofMesh-org/ProofMesh/tree/0cfb48a51b2530fabc98b724879ae20004875bc5/contracts/workbench-v1)的清单。研究台经 Host 操作，不能直连 PM 库。项目/研究台相关迁移（`proofmesh/schema/sql/migrations/` 下的 0016、0018、0023、0024、0028、0031 等）增设项目、可见性、`pm_knowledge_entries`、`pm_work_sources`、`pm_delivery_verifications` 与 `pm_project_dispatch_guards`，沿用 v3 写入路径，无须导入 725-dev 数据。
 
@@ -148,7 +148,7 @@ SH
 ```
 
 - [PG 集成测试](../rust/crates/pm-data/tests/pg_projects/main.rs) 从旧版 schema 升级并重跑迁移，检查全局调度、维护开关、并发认领、租约过期、清单更新期间的重放、复核退回，以及事件写入失败时交付与租约一起回滚。
-- [HTTP 黑盒样例](../rust/crates/pm-host/tests/project_workbenches/main.rs) 在 `alpha` 和 `beta` 分别绑定 [725](../rust/crates/pm-host/tests/fixtures/bench-725.json) 与 [Lean 4](../rust/crates/pm-host/tests/fixtures/bench-lean4.json) 清单。`Author` 在 `alpha` 认领 `probe`，725 升版并暂停后仍按 0.1.0 提交 `probe_report`。`Plan` 接受后引用回执中的 `delivery_id` 和 `version` 创建 `theorem`，并验证同一交付可扇出多个子工作、多来源合并工作可读回全部已接受来源。读 `/alpha/work/theorem` 应见 `OPEN`、`unverified` 和原始证据等级 `numerical`。暂停期间 `Ada` 可继续认领 Lean 任务。通过 `beta` 读取或引用同一交付均返回 404。
+- [HTTP 黑盒样例](../rust/crates/pm-host/tests/project_workbenches/main.rs) 在 `alpha` 和 `beta` 分别绑定 [LAMPAS](../rust/crates/pm-host/tests/fixtures/bench-725.json) 与 [Lean 4](../rust/crates/pm-host/tests/fixtures/bench-lean4.json) 清单。`Author` 在 `alpha` 认领 `probe`，LAMPAS 升版并暂停后仍按 0.1.0 提交 `probe_report`。`Plan` 接受后引用回执中的 `delivery_id` 和 `version` 创建 `theorem`，并验证同一交付可扇出多个子工作、多来源合并工作可读回全部已接受来源。读 `/alpha/work/theorem` 应见 `OPEN`、`unverified` 和原始证据等级 `numerical`。暂停期间 `Ada` 可继续认领 Lean 任务。通过 `beta` 读取或引用同一交付均返回 404。
 
 ### 用新清单接入第三台
 
@@ -158,11 +158,11 @@ SH
 
 ### 复现研究台输入
 
-黑盒测试内置[一份 725 数值实验节选](../rust/crates/pm-host/tests/fixtures/bench-725-report.json)，常规 CI 无需其他仓库。固定提交号以 [workbenches-v1.json](../tests/cross_repo/workbenches-v1.json) 为唯一真相源（当前 `bench_725.commit` 为 `707c3d8a5f79c2745348ef0d74fe6ad96c7258f3`）。可在 Linux x86_64 上按该提交将 `ProofMesh-Bench-725` 检出到同级目录，在 PM 根目录用 Bash 和 jq 比对：
+黑盒测试内置[一份 LAMPAS 数值实验节选](../rust/crates/pm-host/tests/fixtures/bench-725-report.json)，常规 CI 无需其他仓库。固定提交号以 [workbenches-v1.json](../tests/cross_repo/workbenches-v1.json) 为唯一真相源（当前 `bench_725.commit` 为 `707c3d8a5f79c2745348ef0d74fe6ad96c7258f3`）。可在 Linux x86_64 上按该提交将 `ProofMesh-Bench-LAMPAS` 检出到同级目录，在 PM 根目录用 Bash 和 jq 比对：
 
 ```bash
 set -eo pipefail
-lab=../ProofMesh-Bench-725
+lab=../ProofMesh-Bench-LAMPAS
 test "$(git -C "$lab" rev-parse HEAD)" = "$(jq -er .bench_725.commit tests/cross_repo/workbenches-v1.json)"
 cmp "$lab/bench.json" rust/crates/pm-host/tests/fixtures/bench-725.json
 cargo run -q --locked --manifest-path "$lab/rust/Cargo.toml" -p pm-parity-lab -- \
@@ -178,13 +178,13 @@ cargo run -q --locked --manifest-path "$lab/rust/Cargo.toml" -p pm-parity-lab --
 
 ### 四仓跨仓联调回归（P0-E）
 
-版本化跨仓固定输入（725、Lean 4 与独立 Verifier 提交号、清单摘要与期望报告摘要）位于 [tests/cross_repo/workbenches-v1.json](../tests/cross_repo/workbenches-v1.json)。单命令回归脚本 [scripts/e2e_project_workbenches.py](../scripts/e2e_project_workbenches.py) 会在空 PostgreSQL 16 上依次完成迁移、双绑定、独立进程运行 725（含 `delivery_recovery` 预写 outbox 与两类崩溃点补偿回归）与 Lean 4（含 `verify_source` / `build_decomposition_draft` / `build_leaf_draft` / `check_receipt_work_version` 守卫）、24 路并发重放、非作者复核、引用建单、暂停源台、独立 `ProofMesh-Verifier` 离线队列与反伪造通过检查、路由关闭/恢复以及 1 字节清单/正文篡改负向检测：
+版本化跨仓固定输入（LAMPAS、Lean 4 与独立 Verifier 提交号、清单摘要与期望报告摘要）位于 [tests/cross_repo/workbenches-v1.json](../tests/cross_repo/workbenches-v1.json)。单命令回归脚本 [scripts/e2e_project_workbenches.py](../scripts/e2e_project_workbenches.py) 会在空 PostgreSQL 16 上依次完成迁移、双绑定、独立进程运行 LAMPAS（含 `delivery_recovery` 预写 outbox 与两类崩溃点补偿回归）与 Lean 4（含 `verify_source` / `build_decomposition_draft` / `build_leaf_draft` / `check_receipt_work_version` 守卫）、24 路并发重放、非作者复核、引用建单、暂停源台、独立 `ProofMesh-Verifier` 离线队列与反伪造通过检查、路由关闭/恢复以及 1 字节清单/正文篡改负向检测：
 
 ```bash
 cargo build --locked --manifest-path rust/Cargo.toml -p pm-host --bin pm-host
 python3 scripts/e2e_project_workbenches.py \
   --host rust/target/debug/pm-host \
-  --bench-725 ../ProofMesh-Bench-725 \
+  --bench-725 ../ProofMesh-Bench-LAMPAS \
   --bench-lean4 ../ProofMesh-Bench-Lean4 \
   --verifier ../ProofMesh-Verifier
 ```
@@ -200,7 +200,7 @@ CI 用同一份 Host 和三个固定版本的外部仓库，在两个空 Postgre
 ```bash
 common=(
   --host rust/target/debug/pm-host
-  --bench-725 ../ProofMesh-Bench-725
+  --bench-725 ../ProofMesh-Bench-LAMPAS
   --bench-lean4 ../ProofMesh-Bench-Lean4
   --verifier ../ProofMesh-Verifier
 )
@@ -212,7 +212,7 @@ python3 scripts/e2e_project_workbenches.py "${common[@]}" \
 
 `--compare-with` 要求固定版本、干净的外部工作区和离线 Verifier。每轮先验证草案，再跨轮比较全部字段。仅在比较时剔除 `theorem.lean4_draft_sha256` 和 `theorem.lean4_leaf_draft_sha256`，两份原文摘要仍保存在各轮结果中。两份模板摘要、PM 检出版本、三个外部提交、证据等级和离线结果均须一致。草案保持 `pending / unverified`，离线 `not_run` 不代表证明通过。
 
-路由恢复后，在同一 Host 恢复 725，再暂停目标台 Lean。Lean 新建与认领应返回 409 `bench_paused`，725 先前被拒的新建请求可成功并取得首份租约。暂停期间和恢复后都重放原草案，逐项核对回执、工作事件、引用、草案和 725 交付。恢复后再认领暂停前的等待项，租约轮次应为 1。两轮都须记录 `checks.lean_pause_and_resume=true`。旧版结果缺少此项，升级脚本后须从两个空库重新生成。
+路由恢复后，在同一 Host 恢复 LAMPAS，再暂停目标台 Lean。Lean 新建与认领应返回 409 `bench_paused`，LAMPAS 先前被拒的新建请求可成功并取得首份租约。暂停期间和恢复后都重放原草案，逐项核对回执、工作事件、引用、草案和 LAMPAS 交付。恢复后再认领暂停前的等待项，租约轮次应为 1。两轮都须记录 `checks.lean_pause_and_resume=true`。旧版结果缺少此项，升级脚本后须从两个空库重新生成。
 
 独立跨仓 CI 见 [.github/workflows/workbench-cross-repo.yml](../.github/workflows/workbench-cross-repo.yml)（常规主仓 CI 仍保持零外部研究台编译依赖）。
 

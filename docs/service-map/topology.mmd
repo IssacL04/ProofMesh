@@ -17,7 +17,7 @@ flowchart LR
     lean["Lean 与 Lake"]
   end
   subgraph research["研究台与外联"]
-    bench725["725 实验研究台"]
+    lampas["LAMPAS 实验研究台"]
     adapter["Goldbach 适配器"]
     cli["受控 CLI"]
     goldbach["Goldbach 主站"]
@@ -38,8 +38,8 @@ flowchart LR
   client -.->|"安装参与者容器"| worker
   worker -->|"申领作业并回报"| verifier
   worker -.->|"编译与公理检查"| lean
-  worker -.->|"专用实验队列"| bench725
-  bench725 -.->|"项目交付"| host
+  worker -.->|"专用实验队列"| lampas
+  lampas -.->|"项目交付"| host
   adapter -.->|"项目工单与派发保护"| host
   adapter -.->|"在线派发"| cli
   cli -.->|"网关提交"| goldbach

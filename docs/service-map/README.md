@@ -15,7 +15,7 @@ flowchart LR
   W -->|本地执行| L[Lean / Lake]
   A[Goldbach 适配器] -->|项目与结算| H
   A -.->|受控 CLI| S[Goldbach 主站]
-  B[725 研究台] -.->|项目交付| H
+  B[LAMPAS 研究台] -.->|项目交付| H
 ```
 
 [完整拓扑源图](topology.mmd) · [配置源图](configuration.mmd) · [离线查询页](index.html)
@@ -30,7 +30,7 @@ flowchart LR
 | 有项目入口却无法交付 | `projects` 是否挂载，项目类型与请求字段是否匹配 | 自动核验选项、`PM_VERIFY_DELIVERY_LANES`、项目身份 |
 | 作业一直等待 | Host 的 `PM_VERIFY_URL`、Verifier 的队列及持久目录 | Worker 入口、成员登记、能力和环境匹配、租约到期时间 |
 | 已执行却未显示已验证 | 回执签名、作业身份、尝试次数与是否实际执行 | 目标能力是否为 `lean4:l1`。单独查看 `verification_status` 和 `review_status` |
-| 需要复跑 725 实验 | 冻结候选、任务规格、`runner_v1` 与专用通道 | Worker 的程序白名单及留出集复核。实验结果的证据范围见[接口核对](REVIEW.md) |
+| 需要复跑 LAMPAS 实验 | 冻结候选、任务规格、`runner_v1` 与专用通道 | Worker 的程序白名单及留出集复核。实验结果的证据范围见[接口核对](REVIEW.md) |
 | 适配器的外部受理结果未知 | 本地账本、提交键、保护状态和站点回执 | 确认远端是否已受理再决定下一步，避免重复交付 |
 
 ```mermaid

@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | **ProofMesh 主控面**（`/api/v4/projects`） | 项目、成员权限、研究台绑定清单、工单（`work`）、用户租约、交付（`deliveries`）与人工复核 | 不内置课题实验逻辑，不直接执行不可信脚本，不因 Runner 通过而自动设置 `accepted` |
 | **ProofMesh-Verifier** | 执行队列、不透明执行租约（`lease-<16 hex>` + 单调 `epoch`）、`TrustPolicy`、重试状态机与回执签发 | 不直连或回写 PM 工单/交付/复核表；默认离线永不签发 `passed` |
-| **研究台**（如 `ProofMesh-Bench-725`、`ProofMesh-Bench-Lean4` 及任意新研究台） | 领域清单（`bench.json`）、领域规则、通过 Lab Runner Contract v1 封装可执行容器/CLI | 不持有 PM 数据库凭据，不修改 PM 核心表结构或 Host 处理器 |
+| **研究台**（如 `ProofMesh-Bench-LAMPAS`、`ProofMesh-Bench-Lean4` 及任意新研究台） | 领域清单（`bench.json`）、领域规则、通过 Lab Runner Contract v1 封装可执行容器/CLI | 不持有 PM 数据库凭据，不修改 PM 核心表结构或 Host 处理器 |
 | **Lab Runner Contract v1**（本规范） | 标准化的 `job.json` 输入、`result.json` 输出、规范化摘要、退出码与资源/隔离约束 | 不承担队列持久化、认证授权或 PM 业务状态迁移 |
 
 > **关键安全原则**：Runner 返回 `verdict = "passed"` 仅表示「该次受控执行按 Runner 自身谓词完成」，**绝不等价于** ProofMesh 控制面中的 `verification_status = "verified"`，也绝不触发 `auto_accept_on_verify_pass`（后者在 `/api/v4/projects` 清单契约中固定禁止为 `true`）。证据等级（如 `numerical` / `observation`）与人工复核结论仍由研究台交付与项目规划者分别记录。
@@ -122,7 +122,7 @@
 
 ## 6. 与既有研究台及验证器的衔接
 
-- **`ProofMesh-Bench-725`（`parity-725`）**：725 的离线探针与留出复核（`lab725:holdout-check`）可封装为 `runner_kind: "parity_725"`（或参考 `lab_probe`），将规范化实验参数放入 `params`，完整实验报告写入 `--artifacts-dir` 并在 `result.json` 输出 `config_sha256` / `result_sha256` 与 `summary`。研究台适配器再将该结果打包为 `probe_report` 交付提交至 `/api/v4/projects/{p}/work/{w}/deliveries`（`evidence_level: "numerical"`，`verification_status: "unverified"`）。
+- **`ProofMesh-Bench-LAMPAS`（`parity-725`）**：LAMPAS 的离线探针与留出复核（`lab725:holdout-check`）可封装为 `runner_kind: "parity_725"`（或参考 `lab_probe`），将规范化实验参数放入 `params`，完整实验报告写入 `--artifacts-dir` 并在 `result.json` 输出 `config_sha256` / `result_sha256` 与 `summary`。研究台适配器再将该结果打包为 `probe_report` 交付提交至 `/api/v4/projects/{p}/work/{w}/deliveries`（`evidence_level: "numerical"`，`verification_status: "unverified"`）。
 - **`ProofMesh-Bench-Lean4`（`lean4-proof`）**：Lean 4 验证器封装为 `runner_kind: "lean4"`，在 `params` 中传递 `entrypoint`、`toolchain`、`capability`（`lean4:l1` / `lean4:l1-glue` / `lean4:axioms` / `lean4:module-build` / `lean4:l2` / `lean4:certificate`）、`check_axioms` 与 `forbid_sorry`。
   - 真实受控容器内（命中 `ProofMesh-Verifier` `TrustPolicy`）运行固定版本 Lean 4 编译器后，可签发 `trusted_execution = true` 的 `passed` 或 `failed / proof_rejected`。
   - 离线参考实现 [reference_runner.py](../contracts/runner-v1/reference_runner.py) 仅做契约与静态输入检查，**永远输出 `verdict = "not_run"`、`trusted_execution = false`**。
