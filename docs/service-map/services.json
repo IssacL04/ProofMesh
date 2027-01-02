@@ -326,13 +326,13 @@
       ]
     },
     {
-      "id": "bench725",
-      "name": "ProofMesh-Bench-725",
+      "id": "lampas",
+      "name": "ProofMesh-Bench-LAMPAS",
       "visibility": "public",
       "ref": "main",
       "sha": "0be9d1f9c51ee7504c1713f189e3202ce5b214cd",
       "group": "研究台与外联",
-      "label": "725 实验研究台",
+      "label": "LAMPAS 实验研究台",
       "status": "implemented",
       "role": "开展数值实验、障碍记录和断点恢复。runner-v1 将作业交给计算程序，pm-bridge 可把实验报告交给项目工作区。",
       "entrypoints": [
@@ -360,11 +360,11 @@
       ],
       "boundary": "低层客户端默认可发请求。实验结果只提供数值证据。自动复核还需工单锁定 runner_v1、专用队列与获准的可执行包装程序。",
       "evidence": [
-        "bench725/README.md:9-23",
-        "bench725/contracts/runner-v1/adapter.py:910-947",
-        "bench725/contracts/runner-v1/adapter.py:2352-2378",
-        "bench725/contracts/pm-bridge/client.py:173-224",
-        "bench725/contracts/pm-bridge/e6_handoff.py:201-275"
+        "lampas/README.md:9-23",
+        "lampas/contracts/runner-v1/adapter.py:910-947",
+        "lampas/contracts/runner-v1/adapter.py:2352-2378",
+        "lampas/contracts/pm-bridge/client.py:173-224",
+        "lampas/contracts/pm-bridge/e6_handoff.py:201-275"
       ]
     },
     {
@@ -670,30 +670,30 @@
       ]
     },
     {
-      "from": "bench725",
+      "from": "lampas",
       "to": "host",
       "label": "通过 pm-bridge 交付实验报告",
       "status": "conditional",
       "evidence": [
-        "bench725/contracts/pm-bridge/client.py:173-224",
-        "bench725/contracts/pm-bridge/e6_handoff.py:332-398",
+        "lampas/contracts/pm-bridge/client.py:173-224",
+        "lampas/contracts/pm-bridge/e6_handoff.py:332-398",
         "host/rust/crates/pm-router/src/routes/projects.rs:29-63"
       ]
     },
     {
       "from": "worker",
-      "to": "bench725",
+      "to": "lampas",
       "label": "需专用队列、作业输入和可执行包装程序",
       "status": "conditional",
       "evidence": [
         "host/rust/crates/pm-service/src/verifier/lanes/runner.rs:158-217",
         "verifier/rust/crates/pm-worker/src/service.rs:975-1059",
-        "bench725/contracts/runner-v1/adapter.py:2352-2378"
+        "lampas/contracts/runner-v1/adapter.py:2352-2378"
       ]
     },
     {
       "from": "host",
-      "to": "bench725",
+      "to": "lampas",
       "label": "跨仓测试固定实验清单和报告",
       "status": "fixture",
       "evidence": [
@@ -762,7 +762,7 @@
     },
     {
       "from": "host",
-      "to": "bench725",
+      "to": "lampas",
       "sha": "9587e52432dc75e4ddee1aa32511c02b02acdc8c",
       "kind": "fixture",
       "match": false,

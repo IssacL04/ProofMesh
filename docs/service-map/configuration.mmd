@@ -35,7 +35,7 @@ flowchart TB
   subgraph projects["项目外联"]
     adapter["适配器与 SQLite"]
     site["Goldbach 主站"]
-    bench725["725 交付与 runner_v1 输入"]
+    lampas["LAMPAS 交付与 runner_v1 输入"]
     adapter -.->|"GOLDBACH_SITE"| site
   end
   web -->|"静态页面"| proxy
@@ -46,7 +46,7 @@ flowchart TB
   proxy -.->|"PROOFMESH_VERIFIER_UPSTREAM"| participant
   host -.->|"PM_VERIFY_RUNNER_LANES"| jobs
   adapter -.->|"PROOFMESH_BASE_URL"| host
-  bench725 -.->|"需启用 projects"| host
-  jobs -.->|"Worker 执行白名单"| bench725
+  lampas -.->|"需启用 projects"| host
+  jobs -.->|"Worker 执行白名单"| lampas
   classDef primary fill:#e6f1ff,stroke:#3d6394,color:#1a334e
   class host,db,proxy,pool primary

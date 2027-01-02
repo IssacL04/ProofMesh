@@ -345,7 +345,7 @@ curl -sS -X PUT "$BASE/$PROJECT/benches/config-demo" \
 1. **假设**：一句话写清要检验什么、什么结果算反例。
 2. **输入与指纹**：固定输入（例如 `{"rows":[1,1,2]}`），计算 `config_sha256`（规范化的配置/输入字节的 SHA-256，小写十六进制）；`input_fingerprint` 建议用 `sha256:<config_sha256>`，Host 只存不解释。
 3. **期望输出**：写清输出格式与长度上限（正文 ≤ 64 KiB UTF-8）；负面结果同样可以作为记录提交。
-4. **证据等级**：写进 `evidence_level`（例如 725 报告里的 `numerical`、合成计数用例里的 `observation`）。它只是作者声明，不要假设 Host 会据此验证。
+4. **证据等级**：写进 `evidence_level`（例如 LAMPAS 报告里的 `numerical`、合成计数用例里的 `observation`）。它只是作者声明，不要假设 Host 会据此验证。
 5. **清单声明**：工作种类在 `work_kinds` 里，交付种类在 `delivery_kinds` 里；如需离线组件匹配能力，给交付种类写 `auto_verify_capability`（以及可选 `capabilities`），并给工作种类补上 `label`；`bench_id`、`version` 与要用的 PUT 路径和 `manifest_version` 对齐；先跑 §2.3 的原生 CLI 校验。
 6. **一次实验一次交付**：每次提交用新的 `request_id`；只有“同一次提交的网络重试”才复用相同 `request_id` 与完全相同字段。
 7. **独立复核**：找项目内另一名有规划权限的成员复核；不能自审。
