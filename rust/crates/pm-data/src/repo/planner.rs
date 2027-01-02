@@ -208,7 +208,7 @@ impl PlannerWriteRepository for PgRepositories {
     async fn planner_task_quota(&self, member_id: &str) -> Result<PlannerQuota, DomainError> {
         let mut tx = self
             .pool
-            .begin_read_write()
+            .begin_read_only()
             .await
             .map_err(DataError::into_domain)?;
         let quota = planner_quota(&mut tx, member_id).await?;

@@ -127,7 +127,12 @@ pub(super) async fn manage_github(
     action: GitHubManagement,
     now: f64,
 ) -> Result<serde_json::Value, DataError> {
-    let mut tx = repo.pool.begin_read_write().await?;
+    let mut tx = match action {
+        GitHubManagement::List | GitHubManagement::Search { .. } => {
+            repo.pool.begin_read_only().await?
+        }
+        _ => repo.pool.begin_read_write().await?,
+    };
     match action {
         GitHubManagement::List => {}
         GitHubManagement::Search { query, offset, uid } => {

@@ -1,5 +1,8 @@
 //! Member settings and the separately allowlisted contributor view.
-use super::{account::read_json_body, github::same_origin, json_response, live::load_leaderboard};
+use super::{
+    account::read_json_body, github::same_origin, health::no_store_etag_response, json_response,
+    live::load_leaderboard,
+};
 use crate::{
     extract::{credentials, now_seconds},
     traffic::Query,
@@ -24,6 +27,15 @@ fn profile_response(state: &AppState, mut payload: Value) -> Response {
     response
 }
 
+fn profile_etag_response(
+    state: &AppState,
+    mut payload: Value,
+    req_headers: &axum::http::HeaderMap,
+) -> Response {
+    state.service().redact_value(&mut payload);
+    no_store_etag_response(&payload, req_headers)
+}
+
 pub async fn mine(State(state): State<AppState>, request: Request) -> Result<Response, ApiError> {
     if !matches!(*request.method(), Method::GET | Method::HEAD | Method::PUT) {
         return Ok(crate::route_not_taken_over());
@@ -43,14 +55,20 @@ pub async fn mine(State(state): State<AppState>, request: Request) -> Result<Res
         .profiles()
         .ok_or_else(|| ApiError::not_found("route_not_taken_over"))?;
     let tasks = state.routes().contains(&RouteGroup::Tasks);
-    let settings = if request.method() == Method::PUT {
+    let is_put = request.method() == Method::PUT;
+    let req_headers = request.headers().clone();
+    let settings = if is_put {
         same_origin(&state, &request)?;
         let update: ProfileUpdate = read_json_body(request, 16 * 1024).await?;
         profiles.save(&auth, update, tasks).await?
     } else {
         profiles.mine(&auth, tasks).await?
     };
-    Ok(profile_response(&state, json!(settings)))
+    Ok(if is_put {
+        profile_response(&state, json!(settings))
+    } else {
+        profile_etag_response(&state, json!(settings), &req_headers)
+    })
 }
 
 pub async fn visitor(
@@ -90,7 +108,7 @@ pub async fn visitor(
             request.method(),
             &auth,
             Query::BOARD,
-            profile_response(&state, view),
+            profile_etag_response(&state, view, request.headers()),
         ),
         Err(err) => ApiError::from(err).into_response(),
     }

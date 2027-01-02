@@ -5,42 +5,18 @@ LANGUAGE SQL IMMUTABLE AS $$
 $$;
 
 CREATE OR REPLACE FUNCTION pm_json_valid(doc TEXT) RETURNS BOOLEAN
-LANGUAGE plpgsql IMMUTABLE AS $$
-BEGIN
-    IF doc IS NULL THEN
-        RETURN FALSE;
-    END IF;
-    PERFORM doc::jsonb;
-    RETURN TRUE;
-EXCEPTION WHEN invalid_text_representation THEN
-    RETURN FALSE;
-END;
+LANGUAGE SQL IMMUTABLE AS $$
+    SELECT doc IS NOT NULL AND pg_input_is_valid(doc, 'jsonb');
 $$;
 
 CREATE OR REPLACE FUNCTION pm_json_extract_jsonb(doc TEXT, path TEXT) RETURNS JSONB
-LANGUAGE plpgsql IMMUTABLE AS $$
-DECLARE
-    root JSONB;
-    parts TEXT[];
-BEGIN
-    IF doc IS NULL OR path IS NULL THEN
-        RETURN NULL;
-    END IF;
-    BEGIN
-        root := doc::jsonb;
-    EXCEPTION WHEN invalid_text_representation THEN
-        RETURN NULL;
+LANGUAGE SQL IMMUTABLE AS $$
+    SELECT CASE
+        WHEN doc IS NULL OR path IS NULL OR NOT pg_input_is_valid(doc, 'jsonb') THEN NULL
+        WHEN path = '$' THEN doc::jsonb
+        WHEN left(path, 2) = '$.' THEN jsonb_extract_path(doc::jsonb, VARIADIC string_to_array(substring(path FROM 3), '.'))
+        ELSE jsonb_extract_path(doc::jsonb, VARIADIC string_to_array(path, '.'))
     END;
-    IF path = '$' THEN
-        RETURN root;
-    END IF;
-    IF left(path, 2) = '$.' THEN
-        parts := string_to_array(substring(path FROM 3), '.');
-    ELSE
-        parts := string_to_array(path, '.');
-    END IF;
-    RETURN jsonb_extract_path(root, VARIADIC parts);
-END;
 $$;
 
 CREATE OR REPLACE FUNCTION pm_json_text(doc TEXT, path TEXT) RETURNS TEXT
@@ -135,23 +111,12 @@ END;
 $$;
 
 CREATE OR REPLACE FUNCTION pm_json_array_length(doc TEXT) RETURNS INTEGER
-LANGUAGE plpgsql IMMUTABLE AS $$
-DECLARE
-    val JSONB;
-BEGIN
-    IF doc IS NULL THEN
-        RETURN 0;
-    END IF;
-    BEGIN
-        val := doc::jsonb;
-    EXCEPTION WHEN invalid_text_representation THEN
-        RETURN 0;
+LANGUAGE SQL IMMUTABLE AS $$
+    SELECT CASE
+        WHEN doc IS NOT NULL AND pg_input_is_valid(doc, 'jsonb') AND jsonb_typeof(doc::jsonb) = 'array'
+        THEN jsonb_array_length(doc::jsonb)
+        ELSE 0
     END;
-    IF jsonb_typeof(val) = 'array' THEN
-        RETURN jsonb_array_length(val);
-    END IF;
-    RETURN 0;
-END;
 $$;
 
 CREATE OR REPLACE FUNCTION pm_json_each(doc TEXT, path TEXT DEFAULT NULL)

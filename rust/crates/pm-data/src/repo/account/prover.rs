@@ -33,7 +33,9 @@ pub(super) async fn prover_snapshot_raw(
                  AND member_key = $2 AND agent_id = q.claimed_by AND $4
                ORDER BY session_id DESC LIMIT 1
            ) c ON true
-          WHERE q.quota_until > $1 AND (q.claimed_by = $2 OR strpos(q.claimed_by, $3) = 1)
+          WHERE q.quota_until > $1
+            AND left(split_part(q.claimed_by, ':', 1), 64) = left($2, 64)
+            AND (q.claimed_by = $2 OR strpos(q.claimed_by, $3) = 1)
           ORDER BY n.task_id, n.node_id",
     )
     .bind(now)
@@ -329,7 +331,9 @@ pub(super) async fn prover_pulse(
     let agent_id: String = row.try_get("agent_id")?;
     let held: Option<String> = sqlx::query(
         "SELECT node_id FROM proof_quota \
-             WHERE NOT released AND claimed_by = $1 AND quota_until > $2 LIMIT 1",
+             WHERE NOT released \
+               AND left(split_part(claimed_by, ':', 1), 64) = left(split_part($1, ':', 1), 64) \
+               AND claimed_by = $1 AND quota_until > $2 LIMIT 1",
     )
     .bind(&agent_id)
     .bind(checked_at)
