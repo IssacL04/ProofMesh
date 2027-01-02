@@ -204,3 +204,96 @@ async fn preflight_pending_after_transient_faults_does_not_sleep_exponential_bac
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn resource_streak_is_generation_local_and_recovery_never_promotes() {
+    let timeout = TrustedJobStatus::Completed {
+        outcome: "infra_fault".into(),
+        trusted: true,
+        verified: false,
+        failure_class: Some("timeout".into()),
+        receipt_json: serde_json::Value::Null,
+    };
+    let exhausted = TrustedJobStatus::Exhausted;
+    for (recovery, polls, expected) in [
+        (
+            false,
+            vec![exhausted.clone(), exhausted.clone(), timeout.clone()],
+            Some(1),
+        ),
+        (
+            true,
+            vec![exhausted.clone(), exhausted.clone(), timeout.clone()],
+            Some(1),
+        ),
+        (
+            false,
+            vec![timeout.clone(), exhausted, timeout.clone()],
+            Some(1),
+        ),
+        (true, vec![timeout.clone(); 3], Some(3)),
+        (
+            false,
+            vec![
+                timeout.clone(),
+                TrustedJobStatus::Pending {
+                    state: "queued".into(),
+                },
+                timeout.clone(),
+                timeout.clone(),
+            ],
+            None,
+        ),
+    ] {
+        let Some((admin, pool, schema)) = merge_fixture().await else {
+            return;
+        };
+        sqlx::query("UPDATE tasks SET single_file_recovery=$1 WHERE task_id='L-test'")
+            .bind(recovery)
+            .execute(pool.pool())
+            .await
+            .unwrap();
+        for status in polls {
+            sqlx::query("UPDATE task_merge_retries SET retry_at=0 WHERE task_id='L-test'")
+                .execute(pool.pool())
+                .await
+                .unwrap();
+            let api = Arc::new(Verifier(
+                Mutex::new(None),
+                vec![status],
+                AtomicUsize::new(0),
+            ));
+            ExternalVerifierBridge::new(PgRepositories::new(pool.clone()), api.clone())
+                .reconcile_merge(&mut String::new())
+                .await
+                .unwrap();
+            assert_eq!(api.2.load(Ordering::SeqCst), 1);
+        }
+        let (status, mode, error): (String, String, Option<String>) = sqlx::query_as(
+            "SELECT status,merge_mode,merge_error FROM tasks WHERE task_id='L-test'",
+        )
+        .fetch_one(pool.pool())
+        .await
+        .unwrap();
+        assert_eq!(status, "ACTIVE");
+        let retry:Option<(i32,i64,bool)>=sqlx::query_as("SELECT resource_streak,attempt,retry_at>updated_at FROM task_merge_retries WHERE task_id='L-test'").fetch_optional(pool.pool()).await.unwrap();
+        assert_eq!(retry, expected.map(|s| (s, 4, true)));
+        assert_eq!(
+            mode,
+            if expected.is_some() {
+                "single_file"
+            } else {
+                "multi_file"
+            }
+        );
+        if recovery {
+            assert!(error.unwrap().contains("backoff"));
+        }
+        pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(admin.pool())
+            .await
+            .unwrap();
+        admin.close().await;
+    }
+}

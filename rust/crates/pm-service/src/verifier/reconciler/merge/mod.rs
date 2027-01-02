@@ -2,7 +2,7 @@ mod closure;
 mod fallback;
 
 use self::closure::{closure_client, poll_closure, setting, ClosureStatus};
-use self::fallback::{is_kernel_memory_rejection, should_promote_on_resource_deferral};
+use self::fallback::{is_kernel_memory_rejection, MULTI_FILE_RESOURCE_FALLBACK_ATTEMPTS};
 use super::*;
 use crate::verifier::assembly::{
     assemble_closure, assemble_task, can_promote_single_file_assembly_error,
@@ -34,6 +34,30 @@ fn merge_retry_backoff(attempt: u64) -> Duration {
 }
 
 impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
+    async fn defer_resource(
+        &self,
+        task: &pm_data::MergeTask,
+        generation: &str,
+        attempt: u64,
+        fixed_now: Option<f64>,
+        threshold: i32,
+    ) -> Result<MergeSweep, DomainError> {
+        let now = fixed_now.unwrap_or_else(now_epoch_seconds);
+        let compatible = crate::verifier::assembly::compatible_for_promotion(task, false);
+        self.repo
+            .defer_merge_resource(
+                task,
+                generation,
+                attempt,
+                now + merge_retry_backoff(attempt).as_secs_f64(),
+                now,
+                compatible.then_some(threshold),
+            )
+            .await
+            .map_err(DataError::into_domain)?;
+        Ok(MergeSweep::Idle)
+    }
+
     async fn schedule_merge_retry(
         &self,
         task_id: &str,
@@ -310,19 +334,9 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                 ..
             }) if outcome == "failed" && class == "proof_rejected" => {
                 if is_kernel_memory_rejection(receipt_json) {
-                    let promoted = self
-                        .repo
-                        .promote_task_to_multi_file(&task.task_id, task.merge_version)
-                        .await
-                        .map_err(DataError::into_domain)?;
-                    tracing::info!(
-                        task_id = %task.task_id,
-                        request_id = %id,
-                        merge_version = task.merge_version,
-                        promoted,
-                        "single-file merge hit Lean kernel memory cap; evaluated multi_file promotion"
-                    );
-                    return Ok(MergeSweep::Idle);
+                    return self
+                        .defer_resource(&task, &generation, attempt, fixed_now, 1)
+                        .await;
                 }
                 let detail = receipt_json
                     .get("detail")
@@ -350,23 +364,18 @@ impl<R: MergeTaskRepository> ExternalVerifierBridge<R> {
                     } => (outcome, failure_class),
                     _ => ("exhausted".into(), None),
                 };
-                if should_promote_on_resource_deferral(failure_class.as_deref(), attempt) {
-                    let promoted = self
-                        .repo
-                        .promote_task_to_multi_file(&task.task_id, task.merge_version)
-                        .await
-                        .map_err(DataError::into_domain)?;
-                    tracing::info!(
-                        task_id = %task.task_id,
-                        request_id = %id,
-                        merge_version = task.merge_version,
-                        attempt,
-                        %outcome,
-                        ?failure_class,
-                        promoted,
-                        "single-file merge hit repeated resource/timeout limits; evaluated multi_file promotion"
-                    );
-                    return Ok(MergeSweep::Idle);
+                if outcome == "infra_fault"
+                    && matches!(failure_class.as_deref(), Some("resource_limit" | "timeout"))
+                {
+                    return self
+                        .defer_resource(
+                            &task,
+                            &generation,
+                            attempt,
+                            fixed_now,
+                            MULTI_FILE_RESOURCE_FALLBACK_ATTEMPTS,
+                        )
+                        .await;
                 }
                 self.schedule_merge_retry(
                     &task.task_id,

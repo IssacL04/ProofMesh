@@ -26,6 +26,62 @@ impl PgRepositories {
         let mut tx = self.pool.begin_read_write().await?;
         lock_task_merge_retry(&mut tx, task_id).await?;
         lock_merge_task(&mut tx, task_id).await?;
+        let promoted = Self::promote_locked(&mut tx, task_id, merge_version, false).await?;
+        tx.commit().await?;
+        Ok(promoted)
+    }
+
+    pub(in crate::repo::merge) async fn record_resource_failure(
+        &self,
+        task: &super::super::MergeTask,
+        generation: &str,
+        attempt: u64,
+        retry_at: f64,
+        now: f64,
+        promote_after: Option<i32>,
+    ) -> Result<(), DataError> {
+        let id = &task.task_id;
+        let mut tx = self.pool.begin_read_write().await?;
+        lock_task_merge_retry(&mut tx, id).await?;
+        lock_merge_task(&mut tx, id).await?;
+        let streak: Option<i32> = sqlx::query_scalar(
+            "UPDATE task_merge_retries r
+             SET attempt=attempt+1, resource_streak=LEAST(resource_streak::bigint+1,2147483647)::int,
+                 retry_at=$4, updated_at=$5
+             WHERE task_id=$1 AND generation=$2 AND attempt=$3
+               AND EXISTS (SELECT 1 FROM tasks WHERE task_id=$1 AND merge_version=$6
+                 AND merge_mode='single_file' AND status IN ('ACTIVE','MERGED'))
+             RETURNING resource_streak",
+        )
+        .bind(id)
+        .bind(generation)
+        .bind(
+            i64::try_from(attempt)
+                .map_err(|_| DataError::InvalidInput("merge attempt overflow".into()))?,
+        )
+        .bind(retry_at)
+        .bind(now)
+        .bind(task.merge_version)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if let Some(count) = streak {
+            if promote_after.is_some_and(|limit| count >= limit) {
+                Self::promote_locked(&mut tx, id, task.merge_version, true).await?;
+            }
+            sqlx::query("UPDATE tasks SET merge_error='Single-file recovery deferred by verifier resource limit or timeout. Retrying with backoff.'
+                         WHERE task_id=$1 AND single_file_recovery AND merge_mode='single_file'")
+                .bind(id).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn promote_locked(
+        tx: &mut sqlx::PgConnection,
+        task_id: &str,
+        merge_version: i32,
+        resource: bool,
+    ) -> Result<bool, DataError> {
         let mode = sqlx::query_scalar::<_, String>(
             "UPDATE tasks t
              SET merge_mode = CASE WHEN single_file_recovery THEN merge_mode ELSE $3 END,
@@ -37,7 +93,7 @@ impl PgRepositories {
                AND merge_version = $2
                AND status IN ('ACTIVE', 'MERGED')
                AND backend = 'lean'
-               AND merge_mode = 'single_file'
+               AND merge_mode = 'single_file' AND NOT ($4 AND single_file_recovery)
                AND EXISTS (SELECT 1 FROM nodes n WHERE n.task_id = t.task_id
                            AND n.parent_node_id IS NULL AND n.status IN ('VERIFIED', 'DECOMPOSED'))
                AND NOT EXISTS (SELECT 1 FROM nodes n WHERE n.task_id = t.task_id
@@ -47,6 +103,7 @@ impl PgRepositories {
         .bind(task_id)
         .bind(merge_version)
         .bind(MERGE_MODE_MULTI_FILE)
+        .bind(resource)
         .fetch_optional(&mut *tx)
         .await?;
         if mode.is_some() {
@@ -55,7 +112,6 @@ impl PgRepositories {
                 .execute(&mut *tx)
                 .await?;
         }
-        tx.commit().await?;
         Ok(mode.as_deref() == Some(MERGE_MODE_MULTI_FILE))
     }
 

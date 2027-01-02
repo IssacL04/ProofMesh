@@ -43,6 +43,10 @@ pub fn can_promote_single_file_assembly_error(task: &MergeTask, error: &DomainEr
     if error.to_string() == MERGED_PROOF_TOO_LARGE {
         return true;
     }
+    compatible_for_promotion(task, true)
+}
+
+pub(crate) fn compatible_for_promotion(task: &MergeTask, require_scope_error: bool) -> bool {
     let Ok(order) = ordered_nodes(task) else {
         return false;
     };
@@ -100,7 +104,7 @@ pub fn can_promote_single_file_assembly_error(task: &MergeTask, error: &DomainEr
             return false;
         }
     }
-    saw_single_file_only_error
+    !require_scope_error || saw_single_file_only_error
 }
 
 pub fn assemble_task(task: &MergeTask) -> Result<AssembledLeanLeaf, DomainError> {

@@ -3,6 +3,7 @@
 
 mod closure;
 mod single_file;
+pub(crate) use single_file::compatible_for_promotion;
 #[cfg(test)]
 mod tests;
 

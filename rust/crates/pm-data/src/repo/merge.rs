@@ -182,6 +182,16 @@ pub trait MergeTaskRepository: Send + Sync {
         retry_at: f64,
         now: f64,
     ) -> Result<(), DataError>;
+    /// Advance the request and its resource streak exactly once. None disables promotion.
+    async fn defer_merge_resource(
+        &self,
+        task: &MergeTask,
+        generation: &str,
+        attempt: u64,
+        retry_at: f64,
+        now: f64,
+        promote_after: Option<i32>,
+    ) -> Result<(), DataError>;
     async fn clear_merge_retry(&self, task_id: &str) -> Result<(), DataError>;
 }
 
@@ -246,6 +256,19 @@ impl MergeTaskRepository for PgRepositories {
             now,
         )
         .await
+    }
+
+    async fn defer_merge_resource(
+        &self,
+        task: &MergeTask,
+        generation: &str,
+        attempt: u64,
+        retry_at: f64,
+        now: f64,
+        promote_after: Option<i32>,
+    ) -> Result<(), DataError> {
+        self.record_resource_failure(task, generation, attempt, retry_at, now, promote_after)
+            .await
     }
 
     async fn clear_merge_retry(&self, task_id: &str) -> Result<(), DataError> {
