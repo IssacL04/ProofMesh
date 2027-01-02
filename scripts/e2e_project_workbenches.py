@@ -9,7 +9,7 @@ to either workbench process:
 2. Migrates an empty PostgreSQL 16 database and starts standalone ``pm-host``
    with ``PROOFMESH_CAPABILITIES=health,runtime,projects``.
 3. Binds ``parity-725`` and ``lean4-proof`` into projects ``alpha`` and ``beta``.
-4. Runs ``ProofMesh-Bench-725`` (``pm-parity-lab``) as an isolated process,
+4. Runs ``ProofMesh-Bench-LAMPAS`` (``pm-parity-lab``) as an isolated process,
    checks deterministic excerpt & SHA-256 digests, submits with 24-way
    concurrent replay (concurrency=8), tests ``409 request_id_conflict``,
    ``403 self_review_forbidden``, and non-author acceptance.
@@ -22,7 +22,7 @@ to either workbench process:
    draft with 24-way concurrent replay, verifying ``SUBMITTED / pending / unverified``.
 7. Restarts ``pm-host`` without ``projects`` (verifying local ``404``),
    restarts with ``projects`` (verifying state and receipt replay), pauses and
-   resumes Lean with 725 active, and runs explicit 1-byte tamper negative checks.
+   resumes Lean with LAMPAS active, and runs explicit 1-byte tamper negative checks.
 8. Exercises offline queue receipts if a pinned Verifier checkout is supplied.
 """
 
@@ -879,7 +879,7 @@ def check_lean_pause(
             raise CrossRepoMismatchError("lean-pause/block", f"unexpected rejection at {path}")
     call("Ada", "GET", "/alpha/work/lean-blocked", expected_status=404)
 
-    # Retry the exact creation that was denied while 725 was paused.
+    # Retry the exact creation that was denied while LAMPAS was paused.
     call("Plan", "POST", "/alpha/work", new_probe)
     probe_lease = call("Author", "POST", f"/alpha/work/{new_probe['work_id']}/claim", claim)
     if probe_lease["holder_id"] != "Author" or probe_lease["lease_epoch"] != 1:
@@ -939,7 +939,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
     )
     print("[1/8] Pinned commits & bench.json manifests verified.", flush=True)
 
-    # Step 2: Run Bench-725 as an isolated process (+ P0-B delivery/recovery suite) before touching PM.
+    # Step 2: Run Bench-LAMPAS as an isolated process (+ P0-B delivery/recovery suite) before touching PM.
     report_725_bytes = run_bench_725_process(bench_725, pin)
     run_bench_725_delivery_recovery_tests(bench_725)
     report_725 = verify_report_excerpt(
@@ -948,7 +948,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         expected=b725["expected"],
     )
     report_725_text = report_725_bytes.decode("utf-8")
-    print("[2/8] Isolated Bench-725 probe produced exact deterministic excerpt.", flush=True)
+    print("[2/8] Isolated Bench-LAMPAS probe produced exact deterministic excerpt.", flush=True)
 
     with ExitStack() as stack:
         dsn = args.database_url or docker_postgres(stack)
@@ -1163,7 +1163,7 @@ def run_e2e(args: argparse.Namespace) -> dict[str, Any]:
         }
         paused_err = http_call(base, secret, "Plan", "POST", "/alpha/work", new_probe, expected_status=409)
         assert paused_err["error"] == "bench_paused"
-        print("[6/8] Referenced Lean work created (OPEN/unverified/numerical), beta isolated, 725 paused.", flush=True)
+        print("[6/8] Referenced Lean work created (OPEN/unverified/numerical), beta isolated, LAMPAS paused.", flush=True)
 
         # Step 7: Ada reads source delivery, verifies SHA-256, runs isolated Bench-Lean4 process, submits draft.
         fetched_source = http_call(base, secret, "Ada", "GET", probe_path)
@@ -1429,7 +1429,7 @@ def check_repeat(first: dict[str, Any], second: dict[str, Any]) -> None:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Run #886 P0-E cross-repo workbench regression.")
     parser.add_argument("--host", required=True, help="Path to compiled pm-host binary")
-    parser.add_argument("--bench-725", required=True, help="Path to ProofMesh-Bench-725 checkout")
+    parser.add_argument("--bench-725", required=True, help="Path to ProofMesh-Bench-LAMPAS checkout")
     parser.add_argument("--bench-lean4", required=True, help="Path to ProofMesh-Bench-Lean4 checkout")
     parser.add_argument("--verifier", help="Optional path to ProofMesh-Verifier checkout")
     parser.add_argument("--database-url", help="Empty PostgreSQL 16 DSN (starts docker postgres:16-alpine if omitted)")

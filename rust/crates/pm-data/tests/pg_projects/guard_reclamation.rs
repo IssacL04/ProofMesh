@@ -100,7 +100,7 @@ async fn dispatch_guard_ttl_expiry_reclaim_force_release_and_seam05_auto_verify_
                 "schema_version": 1,
                 "bench_id": "lab725",
                 "version": "v1",
-                "display_name": "Lab 725",
+                "display_name": "LAMPAS",
                 "work_kinds": {"holdout": {}},
                 "delivery_kinds": {
                     "patch": {
