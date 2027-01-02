@@ -21,9 +21,9 @@ use serde_json::{json, Value};
 
 use crate::error::ApiError;
 use crate::extract::{
-    bearer_token, credentials, now_seconds, session_cookie, valid_session_cookie, weak_etag,
+    bearer_token, credentials, now_seconds, session_cookie, valid_session_cookie,
 };
-use crate::routes::{conditional_response, endpoint_directory, json_response};
+use crate::routes::{endpoint_directory, json_response};
 use crate::{AppState, RouteGroup, RuntimeFlags};
 
 fn enabled_capabilities(
@@ -215,15 +215,7 @@ pub async fn handler(State(state): State<AppState>, request: Request) -> Respons
     );
     attach_profiles(&state, &mut payload);
     attach_points(&state, &mut payload).await;
-    let body = match serde_json::to_vec(&payload) {
-        Ok(body) => body,
-        Err(error) => {
-            return ApiError::internal("serialize_payload")
-                .with_message(error.to_string())
-                .into_response()
-        }
-    };
-    conditional_response(&payload, &weak_etag(&body), request.headers())
+    super::validated_json_response(&payload, request.headers())
 }
 
 pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> Response {
@@ -232,6 +224,7 @@ pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> R
         Ok(runtime) => runtime,
         Err(error) => return ApiError::from(error).into_response(),
     };
+    let credential = credentials(request.headers());
     let session_token = web_session_token(request.headers()).map(str::to_owned);
     let github_login = runtime.github_login;
     let web_flow = state.web.as_deref();
@@ -241,7 +234,21 @@ pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> R
             _ => Ok(None),
         }
     };
-    let (session_res, points_fields) = tokio::join!(session_fut, resolve_points_fields(&state));
+    let health_fut = async {
+        if !state.routes().contains(&RouteGroup::Health)
+            || matches!(credential, Credentials::Anonymous)
+        {
+            return None;
+        }
+        let auth = state
+            .service()
+            .authorize(credential, ReadRoute::Health, now)
+            .await
+            .ok()?;
+        state.service().health(&auth).await.ok()
+    };
+    let (session_res, points_fields, health_payload) =
+        tokio::join!(session_fut, resolve_points_fields(&state), health_fut);
     let (github_username, github_bound) = match session_res {
         Ok(Some((login, bound))) => (Some(login), bound),
         Ok(None) => (None, false),
@@ -257,6 +264,9 @@ pub async fn web_bootstrap(State(state): State<AppState>, request: Request) -> R
     );
     attach_profiles(&state, &mut payload);
     apply_points_fields(&mut payload, points_fields);
+    if let Some(health) = health_payload {
+        payload["health"] = health;
+    }
     let mut response = json_response(&payload);
     response.headers_mut().insert(
         header::VARY,

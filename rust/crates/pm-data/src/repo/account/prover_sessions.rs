@@ -76,16 +76,39 @@ pub(super) async fn release_leased_nodes(
     agent_ids: &[String],
     caller_now: Option<f64>,
 ) -> Result<(u64, f64), DataError> {
-    let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT node_id FROM nodes
-         WHERE status = 'LEASED' AND (claimed_by = ANY($1)
-             OR ($2::text IS NOT NULL AND (claimed_by = $2 OR strpos(claimed_by, $2 || ':') = 1)))
-         ORDER BY node_id FOR UPDATE",
-    )
-    .bind(agent_ids)
-    .bind(member)
-    .fetch_all(&mut *tx)
-    .await?;
+    let mut owners: Vec<String> = agent_ids
+        .iter()
+        .map(|id| {
+            id.split(':')
+                .next()
+                .unwrap_or(id)
+                .chars()
+                .take(64)
+                .collect()
+        })
+        .collect();
+    if let Some(m) = member {
+        owners.push(m.split(':').next().unwrap_or(m).chars().take(64).collect());
+    }
+    owners.sort();
+    owners.dedup();
+    let ids: Vec<String> = if owners.is_empty() {
+        Vec::new()
+    } else {
+        sqlx::query_scalar(
+            "SELECT node_id FROM nodes
+             WHERE status = 'LEASED'
+               AND left(split_part(claimed_by, ':', 1), 64) = ANY($3)
+               AND (claimed_by = ANY($1)
+                 OR ($2::text IS NOT NULL AND (claimed_by = $2 OR strpos(claimed_by, $2 || ':') = 1)))
+             ORDER BY node_id FOR UPDATE",
+        )
+        .bind(agent_ids)
+        .bind(member)
+        .bind(&owners)
+        .fetch_all(&mut *tx)
+        .await?
+    };
     let checked_at = match caller_now {
         Some(now) => crate::lease_clock::lease_now(tx, now).await?,
         None => crate::lease_clock::primary_now(tx).await?,

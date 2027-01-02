@@ -357,3 +357,82 @@ async fn project_writes_keep_unbound_cookie_401_and_enforce_same_origin_for_boun
         StatusCode::SERVICE_UNAVAILABLE
     );
 }
+
+#[tokio::test]
+async fn web_bootstrap_embeds_health_when_authenticated_and_omits_for_anonymous() {
+    let app = build_router(state_with(&[RouteGroup::Runtime, RouteGroup::Health]));
+
+    let (anon_status, _, anon_body) = call(app.clone(), request("/api/web/bootstrap")).await;
+    assert_eq!(anon_status, StatusCode::OK);
+    assert!(json(&anon_body).get("health").is_none());
+
+    let auth_req = Request::builder()
+        .uri("/api/web/bootstrap")
+        .header(header::AUTHORIZATION, "Bearer member")
+        .body(Body::empty())
+        .unwrap();
+    let (auth_status, _, auth_body) = call(app, auth_req).await;
+    assert_eq!(auth_status, StatusCode::OK);
+    let payload = json(&auth_body);
+    assert!(payload["health"].is_object());
+    assert_eq!(payload["health"]["ok"], true);
+}
+
+#[tokio::test]
+async fn site_notices_model_tiers_and_leaderboard_queries_support_etag_limit_and_member() {
+    let app = build_router(state_with(&[
+        RouteGroup::SiteNotices,
+        RouteGroup::ModelsTiers,
+        RouteGroup::ClusterLive,
+    ]));
+
+    for uri in ["/api/site-notices", "/api/models/tiers"] {
+        let (st1, h1, _) = call(app.clone(), request(uri)).await;
+        assert_eq!(st1, StatusCode::OK, "{uri}");
+        let etag = header_text(&h1, "etag");
+        assert!(etag.starts_with("W/\""), "{uri} missing weak etag");
+        assert_eq!(header_text(&h1, "cache-control"), "private, no-cache");
+
+        let cond = Request::builder()
+            .uri(uri)
+            .header(header::IF_NONE_MATCH, &etag)
+            .body(Body::empty())
+            .unwrap();
+        let (st2, _, b2) = call(app.clone(), cond).await;
+        assert_eq!(st2, StatusCode::NOT_MODIFIED, "{uri} expected 304");
+        assert!(b2.is_empty());
+    }
+
+    // Leaderboard limit & season member lookup.
+    let lb_limit_req = Request::builder()
+        .uri("/api/leaderboard?limit=1")
+        .header(header::AUTHORIZATION, "Bearer member")
+        .body(Body::empty())
+        .unwrap();
+    let (st, _, body) = call(app.clone(), lb_limit_req).await;
+    assert_eq!(st, StatusCode::OK);
+    let payload = json(&body);
+    assert!(payload["members"].as_array().unwrap().len() <= 1);
+    assert!(payload["members_total"].is_u64());
+
+    let lb_bad_limit = Request::builder()
+        .uri("/api/leaderboard?limit=0")
+        .header(header::AUTHORIZATION, "Bearer member")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        call(app.clone(), lb_bad_limit).await.0,
+        StatusCode::BAD_REQUEST
+    );
+
+    let lb_member_req = Request::builder()
+        .uri("/api/leaderboard?member=nobody")
+        .header(header::AUTHORIZATION, "Bearer member")
+        .body(Body::empty())
+        .unwrap();
+    let (st, _, body) = call(app, lb_member_req).await;
+    assert_eq!(st, StatusCode::OK);
+    let payload = json(&body);
+    assert!(payload.get("member_summary").is_some());
+    assert!(payload.get("members").is_none());
+}

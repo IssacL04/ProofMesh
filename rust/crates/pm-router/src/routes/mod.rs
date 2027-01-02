@@ -138,12 +138,6 @@ fn json_bytes(body: impl Into<Body>) -> Response {
     response
 }
 
-/// Serializes `payload` with a validator and answers `304` on a matching
-/// `If-None-Match`, mirroring `reply_snapshot` in the Python Host.
-pub(crate) fn conditional_response(payload: &Value, etag: &str, headers: &HeaderMap) -> Response {
-    conditional_body(etag, headers, || json_response(payload))
-}
-
 fn conditional_body(
     etag: &str,
     headers: &HeaderMap,

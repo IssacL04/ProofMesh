@@ -126,7 +126,7 @@ impl OleanRepository for PgRepositories {
                AND ($3::text IS NULL OR s.project_id=$3) AND ($4::text IS NULL OR s.snapshot_id=$4)
              ORDER BY s.created_at DESC, s.snapshot_id")
             .bind(member).bind(&filter.task_id).bind(&filter.project_id).bind(id)
-            .fetch_all(self.pool.pool()).await?;
+            .fetch_all(self.pool.reader_pool()).await?;
         rows.into_iter()
             .map(|row| {
                 Ok(OleanRecord {

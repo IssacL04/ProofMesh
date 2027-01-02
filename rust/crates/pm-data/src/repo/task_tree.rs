@@ -67,7 +67,7 @@ pub struct TreeCursor {
 // failures only, with a bounded lookup in cache_lookup.
 const OVERVIEW: &str = concat!("
 WITH expired_leases AS MATERIALIZED (
-    SELECT node_id FROM nodes WHERE status = 'LEASED' AND lease_expires_at <= $2
+    SELECT node_id FROM nodes WHERE task_id = $1 AND status = 'LEASED' AND lease_expires_at <= $2
 ), scoped AS MATERIALIZED (
     SELECT n.node_id, n.parent_node_id, n.version, n.dispatch_paused,
         ", crate::repo::rows::visible_node_status!("n", "e.node_id IS NOT NULL"), " AS status

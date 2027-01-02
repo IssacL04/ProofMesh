@@ -153,7 +153,7 @@ pub async fn models_tiers(State(state): State<AppState>, request: Request) -> Re
     };
     let model_id = query_value_first(&pairs, "model_id");
     match state.service().model_tiers(&auth, model_id) {
-        Ok(payload) => json_response(&payload),
+        Ok(payload) => super::validated_json_response(&payload, request.headers()),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -181,7 +181,7 @@ pub async fn site_notices(State(state): State<AppState>, request: Request) -> Re
         .site_notices(&auth, now, after_id, unread)
         .await
     {
-        Ok(payload) => json_response(&payload),
+        Ok(payload) => super::validated_json_response(&payload, request.headers()),
         Err(error) => ApiError::from(error).into_response(),
     }
 }
@@ -239,9 +239,13 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
         Some(_) => return ApiError::bad_request("invalid_leaderboard_scope").into_response(),
     };
     let member_filter = query_value(&pairs, "member").filter(|value| !value.trim().is_empty());
-    if member_filter.is_some() && !historical_only {
-        return ApiError::bad_request("invalid_leaderboard_scope").into_response();
-    }
+    let limit = match query_value(&pairs, "limit") {
+        None => None,
+        Some(raw) => match raw.trim().parse::<usize>() {
+            Ok(n) if (1..=1000).contains(&n) => Some(n),
+            _ => return ApiError::bad_request("invalid_leaderboard_limit").into_response(),
+        },
+    };
     if let Some(response) = state
         .traffic
         .preflight(request.method(), &auth, Query::BOARD)
@@ -251,6 +255,16 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
     let board = load_leaderboard(&state, now, historical_only, member_filter).await;
     match board {
         Ok(mut payload) => {
+            if let Some(limit) = limit {
+                if let Some(members) = payload
+                    .get_mut("members")
+                    .and_then(serde_json::Value::as_array_mut)
+                {
+                    let total = members.len();
+                    members.truncate(limit);
+                    payload["members_total"] = serde_json::json!(total);
+                }
+            }
             state.service().redact_value(&mut payload);
             if let Some(profiles) = state.profiles() {
                 profiles.mark_public(&mut payload).await;
@@ -266,6 +280,41 @@ pub async fn leaderboard(State(state): State<AppState>, request: Request) -> Res
     }
 }
 
+fn extract_season_member(board: &serde_json::Value, target_member: &str) -> serde_json::Value {
+    let needle = target_member.trim();
+    let members = board["members"].as_array();
+    let total = members.map_or(0, Vec::len);
+    let summary = members.and_then(|rows| {
+        rows.iter().enumerate().find_map(|(idx, row)| {
+            let name = row["member"].as_str()?.trim();
+            if !name.eq_ignore_ascii_case(needle) {
+                return None;
+            }
+            let mut obj = row.as_object()?.clone();
+            obj.insert("rank".to_string(), serde_json::json!(idx + 1));
+            Some(serde_json::Value::Object(obj))
+        })
+    });
+    let mut out = serde_json::json!({
+        "scoring_source": board.get("scoring_source").cloned().unwrap_or_else(|| serde_json::json!("legacy")),
+        "tasks_total": board.get("tasks_total").cloned().unwrap_or_else(|| serde_json::json!(0)),
+        "tasks_merged": board.get("tasks_merged").cloned().unwrap_or_else(|| serde_json::json!(0)),
+        "members_total": total,
+        "member_summary": summary,
+    });
+    for key in [
+        "historical_available",
+        "historical_members_total",
+        "reward_highlights",
+        "scoring_formula",
+    ] {
+        if let Some(value) = board.get(key) {
+            out[key] = value.clone();
+        }
+    }
+    out
+}
+
 /// Share the season choice and native fallback with the profile rank.
 pub(super) async fn load_leaderboard(
     state: &AppState,
@@ -274,7 +323,7 @@ pub(super) async fn load_leaderboard(
     member_filter: Option<&str>,
 ) -> Result<serde_json::Value, pm_domain::DomainError> {
     let points_fut = async {
-        if historical_only || member_filter.is_some() {
+        if historical_only {
             None
         } else {
             match state.points() {
@@ -287,16 +336,22 @@ pub(super) async fn load_leaderboard(
         .service()
         .leaderboard(now, state.online_window_seconds());
     let (points_board, native_board) = tokio::join!(points_fut, native_fut);
-    match (points_board, native_board, member_filter) {
-        (_, Ok(native), Some(target)) => Ok(pm_service::points::extract_historical_member(
+    match (points_board, native_board, historical_only, member_filter) {
+        (_, Ok(native), true, Some(target)) => Ok(pm_service::points::extract_historical_member(
             &native, target,
         )),
-        (Some(points), Ok(native), None) => {
+        (Some(points), Ok(native), false, Some(target)) => {
+            let combined = pm_service::points::combine_leaderboards(points, &native);
+            Ok(extract_season_member(&combined, target))
+        }
+        (Some(points), Err(_), false, Some(target)) => Ok(extract_season_member(&points, target)),
+        (None, Ok(native), false, Some(target)) => Ok(extract_season_member(&native, target)),
+        (Some(points), Ok(native), _, None) => {
             Ok(pm_service::points::combine_leaderboards(points, &native))
         }
-        (Some(points), Err(_), None) => Ok(points),
-        (None, native, None) => native,
-        (_, Err(error), Some(_)) => Err(error),
+        (Some(points), Err(_), _, None) => Ok(points),
+        (None, native, _, None) => native,
+        (_, Err(error), _, Some(_)) => Err(error),
     }
 }
 
